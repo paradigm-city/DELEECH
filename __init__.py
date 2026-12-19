@@ -286,21 +286,23 @@ class Plugin(BasePlugin):
         self._migrate_legacy_database_location()
 
         self._startup_backup_done = False
-        self.conn = sqlite3.connect(self.database_path)
-        self.csr = self.conn.cursor()
+        self._open_database()
 
     def __del__(self):
-        self._stop_periodic_refresh()
-        self._unhook_plugin_settings_dialog()
-        self._teardown_ui()
-        try:
-            self.csr.close()
-        except Exception:
-            pass
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        # Leave the UI alone: this may run long after unloading, when it belongs to a new instance of the plugin
+        self._close_database()
+
+    def _open_database(self):
+        # Autocommit: otherwise each write keeps the database locked until the next commit, even if it changed nothing
+        self.conn = sqlite3.connect(self.database_path, isolation_level=None)
+        self.csr = self.conn.cursor()
+
+    def _close_database(self):
+        for name in ("csr", "conn"):
+            try:
+                getattr(self, name).close()
+            except Exception:
+                pass
 
     def init(self):
         self._hook_plugin_settings_dialog()
@@ -309,11 +311,15 @@ class Plugin(BasePlugin):
 
     def disable(self):
         self._is_unloaded = True
-        for account in self.rude_accounts.values():
-            account.cancel_sign_in()
-        self._stop_periodic_refresh()
-        self._unhook_plugin_settings_dialog()
-        self._teardown_ui()
+        try:
+            for account in self.rude_accounts.values():
+                account.cancel_sign_in()
+            self._stop_periodic_refresh()
+            self._unhook_plugin_settings_dialog()
+            self._teardown_ui()
+        finally:
+            # Don't wait for __del__, something may still refer to the plugin after it is unloaded
+            self._close_database()
 
     def unloaded_notification(self):
         self._stop_periodic_refresh()
@@ -477,14 +483,7 @@ class Plugin(BasePlugin):
                 self._prune_backups(prefix="deleech_replaced_", max_count=10)
 
             # 2. Close active connection and cursor
-            try:
-                self.csr.close()
-            except Exception:
-                pass
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+            self._close_database()
 
             # 3. Clean up active WAL and SHM files to ensure restored DB is clean
             for ext in ("-wal", "-shm"):
@@ -500,8 +499,7 @@ class Plugin(BasePlugin):
             shutil.copy2(latest_backup, self.database_path)
 
             # 5. Re-open connection and cursor
-            self.conn = sqlite3.connect(self.database_path)
-            self.csr = self.conn.cursor()
+            self._open_database()
 
             # 6. Re-run dbinit, clear and rehydrate in-memory state
             self.dbinit()
@@ -515,8 +513,7 @@ class Plugin(BasePlugin):
         except Exception as e:
             self.log("Failed to revert database to backup: %s", e)
             try:
-                self.conn = sqlite3.connect(self.database_path)
-                self.csr = self.conn.cursor()
+                self._open_database()
             except Exception:
                 pass
             return False, str(e)
@@ -1643,6 +1640,9 @@ class Plugin(BasePlugin):
             self.log_debug("UI initialization skipped: %s", e)
 
     def _setup_ui(self):
+        if self._is_unloaded:
+            return False
+
         try:
             from gi.repository import GLib, Gio
             import pynicotine.gtkgui.application as app_module
