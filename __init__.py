@@ -6,7 +6,7 @@
 # Author: paradigm_city
 # Description: DELEECH plugin for nicotine+
 # Version: 0.8
-# Schema version: 4
+# Schema version: 5
 
 from pynicotine.pluginsystem import BasePlugin
 from pynicotine.config import config
@@ -15,8 +15,19 @@ import sqlite3
 import os
 import shutil
 import re
+import threading
+import time
+
+import deleech_rudometer as rudometer
 
 class Plugin(BasePlugin):
+
+    # Rud-o-meter limits
+    RUDE_COLLECT_SECONDS = 10       # wait for further lines, and rate them together
+    RUDE_REPLY_DAYS = 14            # only rate replies this long after the last warning
+    RUDE_MAX_LINES = 20             # per rating
+    RUDE_MAX_DAILY_PER_USER = 10    # ratings cost money, don't let users run up the bill
+    RUDE_MAX_DAILY = 100
 
     PLACEHOLDERS = {
         "%files%": "num_files",
@@ -62,8 +73,21 @@ class Plugin(BasePlugin):
             "ui_refresh_interval": 30,
             "show_ui_tab": True,
             "debug_log": False,
-            "schema_version": 4,
-            "banned_name_patterns": "^LeecherNameHere"
+            "schema_version": 5,
+            "banned_name_patterns": "^LeecherNameHere",
+            "rude_provider": rudometer.PROVIDER_OFF,
+            "rude_trial_mode": True,
+            "rude_show_from": 4,
+            "rude_strike_from": 4,
+            "rude_temp_ban_from": 6,
+            "rude_ban_from": 7,
+            "rude_claude_api_key": "",
+            "rude_claude_model": rudometer.DEFAULT_CLAUDE_MODEL,
+            "rude_chatgpt_model": "",
+            "rude_openrouter_model": "anthropic/claude-haiku-5.5",
+            "rude_other_url": "",
+            "rude_other_api_key": "",
+            "rude_other_model": ""
         }
 
         self.metasettings = {
@@ -144,6 +168,71 @@ class Plugin(BasePlugin):
                     "Example: ^aurral_ matches any name starting with aurral_"
                 ),
                 "type": "textview"
+            },
+            "rude_provider": {
+                "description": (
+                    "Rud-o-meter: AI service that rates how rude replies to warnings are. "
+                    "The text of these replies is sent to the selected service, without usernames:"
+                ),
+                "type": "dropdown",
+                "options": rudometer.PROVIDERS
+            },
+            "rude_trial_mode": {
+                "description": "Rud-o-meter: trial mode, only show what would happen instead of adding strikes and banning",
+                "type": "bool"
+            },
+            "rude_show_from": {
+                "description": "Rud-o-meter: show in monitor tab from score (0 = friendly, 10 = threats or hate):",
+                "type": "int", "minimum": 1, "maximum": 10
+            },
+            "rude_strike_from": {
+                "description": "Rud-o-meter: add an extra strike from score (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_temp_ban_from": {
+                "description": "Rud-o-meter: ban temporarily from score, unless already banned (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_ban_from": {
+                "description": "Rud-o-meter: ban permanently from score (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_claude_api_key": {
+                "description": "Claude: API key (empty = use the ANTHROPIC_API_KEY environment variable):",
+                "type": "string"
+            },
+            "rude_claude_model": {
+                "description": "Claude: model:",
+                "type": "dropdown",
+                "options": rudometer.CLAUDE_MODELS
+            },
+            "rude_chatgpt_model": {
+                "description": "ChatGPT: model (empty = first one available for your plan):",
+                "type": "string"
+            },
+            "rude_openrouter_model": {
+                "description": "OpenRouter: model, see https://openrouter.ai/models:",
+                "type": "string"
+            },
+            "rude_other_url": {
+                "description": "Other web service: address of its OpenAI compatible API:",
+                "type": "string"
+            },
+            "rude_other_api_key": {
+                "description": "Other web service: API key:",
+                "type": "string"
+            },
+            "rude_other_model": {
+                "description": "Other web service: model:",
+                "type": "string"
+            }
+        }
+
+        self.commands = {
+            "rudometer": {
+                "callback": self.rudometer_command,
+                "description": "Test the DELEECH rud-o-meter with a text, without consequences for anyone",
+                "parameters": ["<text>"]
             }
         }
 
@@ -161,11 +250,27 @@ class Plugin(BasePlugin):
         self.window = None
         self._refresh_timeout_id = None
 
+        # Rud-o-meter state
+        self._is_unloaded = False
+        self._warned_users = set()
+        self._rude_lines = {}
+        self._rude_calls = []
+        self._rude_paused_until = 0
+
         config_folder_path, data_folder_path = config.get_user_folders()
 
         # database and backups
         self.config_folder_path = config_folder_path
         self.data_folder_path = data_folder_path
+
+        # Kept out of the plugin folder, which might get shared or published
+        self.rude_accounts = {
+            rudometer.PROVIDER_CHATGPT:
+                rudometer.ChatGPTAccount(os.path.join(data_folder_path, "deleech_chatgpt.json")),
+            rudometer.PROVIDER_OPENROUTER:
+                rudometer.OpenRouterAccount(os.path.join(data_folder_path, "deleech_openrouter.json"))
+        }
+
         self.database_path = os.path.join(data_folder_path, "deleech.db")
         self.backup_dir = os.path.join(data_folder_path, "deleech_backups")
         self.plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -203,6 +308,9 @@ class Plugin(BasePlugin):
             self._init_ui()
 
     def disable(self):
+        self._is_unloaded = True
+        for account in self.rude_accounts.values():
+            account.cancel_sign_in()
         self._stop_periodic_refresh()
         self._unhook_plugin_settings_dialog()
         self._teardown_ui()
@@ -456,6 +564,9 @@ class Plugin(BasePlugin):
         self.csr.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_peers'")
         if self.csr.fetchone() is None:
             db_version = min(db_version, 3)
+        self.csr.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rudeness'")
+        if self.csr.fetchone() is None:
+            db_version = min(db_version, 4)
 
         # maintain database schema
         if db_version < 2:
@@ -492,6 +603,22 @@ class Plugin(BasePlugin):
             self.conn.commit()
             db_version = 4
 
+        if db_version < 5:
+            self.log_debug("update schema to version 5")
+            self.csr.execute(
+                "CREATE TABLE IF NOT EXISTS rudeness("
+                "id INTEGER PRIMARY KEY, "
+                "user TEXT NOT NULL, "
+                "rated_at DATETIME, "
+                "score INTEGER, "
+                "reason TEXT, "
+                "reaction TEXT"
+                ")"
+            )
+            self.csr.execute("CREATE INDEX IF NOT EXISTS idx_rudeness_user ON rudeness(user);")
+            self.conn.commit()
+            db_version = 5
+
         try:
             self.csr.execute(f"PRAGMA user_version = {db_version};")
             self.conn.commit()
@@ -500,9 +627,10 @@ class Plugin(BasePlugin):
 
         self.settings["schema_version"] = db_version
 
-        # Clean up stale entries older than 90 days from verified_peers
+        # Clean up stale entries older than 90 days from verified_peers and rudeness
         try:
             self.csr.execute("DELETE FROM verified_peers WHERE date(verified_at) < date('now', '-90 days')")
+            self.csr.execute("DELETE FROM rudeness WHERE date(rated_at) < date('now', '-90 days')")
             self.conn.commit()
         except Exception:
             pass
@@ -588,6 +716,9 @@ class Plugin(BasePlugin):
     def settings_changed_notification(self, before, after):
         if before.get("banned_name_patterns") != after.get("banned_name_patterns"):
             self._compile_banned_patterns()
+
+        if any(before.get(key) != value for key, value in after.items() if key.startswith("rude_")):
+            self._rude_paused_until = 0
 
         if before.get("show_ui_tab") != after.get("show_ui_tab"):
             if after.get("show_ui_tab"):
@@ -950,22 +1081,26 @@ class Plugin(BasePlugin):
                 self.conn.commit()
                 self.core.network_filter.ban_user(user)
                 if self.settings["ban_message"]:
+                    self._warned_users.add(user)
                     for line in self.settings["ban_message"].splitlines():
                         for placeholder, option_key in self.PLACEHOLDERS.items():
                             line = line.replace(placeholder, str(self.settings[option_key]))
                         line = line.replace("%leecher%", user)
                         self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
             else:
-                self.probed_users[user] = "check_before_ban"
-                try:
-                    self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["check_before_ban", user])
-                    self.conn.commit()
-                except Exception:
-                    pass
-                self.log_debug("%s: final request shares before ban", user)
-                self.core.userbrowse.request_user_shares(user)
+                self._start_final_check(user)
 
         self.trigger_ui_refresh()
+
+    def _start_final_check(self, user):
+        self.probed_users[user] = "check_before_ban"
+        try:
+            self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["check_before_ban", user])
+            self.conn.commit()
+        except Exception:
+            pass
+        self.log_debug("%s: final request shares before ban", user)
+        self.core.userbrowse.request_user_shares(user)
 
     def _ensure_strike_row(self, user):
         self.csr.execute("insert or ignore into strikes(leecher, strikes, strikes_total, mb_uploaded) "
@@ -1044,6 +1179,8 @@ class Plugin(BasePlugin):
                 self.trigger_ui_refresh()
                 return
 
+            self._warned_users.add(user)
+
             for line in self.settings["message"].splitlines():
                 for placeholder, option_key in self.PLACEHOLDERS.items():
                     line = line.replace(placeholder, str(self.settings[option_key]))
@@ -1079,6 +1216,298 @@ class Plugin(BasePlugin):
         self.trigger_ui_refresh()
 
     # -------------------------------------------------------------------------
+    # Rud-o-meter (AI rating of replies to warnings)
+    # -------------------------------------------------------------------------
+
+    def incoming_private_chat_notification(self, user, line):
+
+        if self.settings["rude_provider"] == rudometer.PROVIDER_OFF or not line.strip():
+            return
+
+        if user in self._rude_lines:
+            # More lines of a reply we are already collecting
+            if len(self._rude_lines[user]) < self.RUDE_MAX_LINES:
+                self._rude_lines[user].append(line)
+            return
+
+        if user in self.core.buddies.users or not self._was_warned_recently(user):
+            return
+
+        self._rude_lines[user] = [line]
+
+        from pynicotine.events import events
+        events.schedule(delay=self.RUDE_COLLECT_SECONDS, callback=self._rate_reply, callback_args=(user,))
+
+    def _was_warned_recently(self, user):
+        if user in self._warned_users:
+            return True
+
+        self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND strikes_total > 0 AND laststrikedate >= datetime('now', ?)",
+                         [user, f"-{self.RUDE_REPLY_DAYS} days"])
+        return self.csr.fetchone() is not None
+
+    def _rate_reply(self, user):
+
+        lines = self._rude_lines.pop(user, None)
+
+        if self._is_unloaded or not lines:
+            return
+
+        now = time.monotonic()
+        self._rude_calls = [(when, name) for when, name in self._rude_calls if when > now - 24 * 3600]
+
+        if now < self._rude_paused_until:
+            self.log_debug("%s: reply not rated, rud-o-meter is paused after an error", user)
+            return
+
+        if (len(self._rude_calls) >= self.RUDE_MAX_DAILY
+                or sum(name == user for _when, name in self._rude_calls) >= self.RUDE_MAX_DAILY_PER_USER):
+            self.log_debug("%s: reply not rated, daily rud-o-meter limit reached", user)
+            return
+
+        self._rude_calls.append((now, user))
+        self._start_rating(user, "\n".join(lines))
+
+    def _start_rating(self, user, text):
+        """Rates a text in the background. If user is None, this is only a test."""
+
+        provider = self.settings["rude_provider"]
+        api_key = model = base_url = ""
+
+        if provider == rudometer.PROVIDER_CLAUDE:
+            api_key, model = self.settings["rude_claude_api_key"], self.settings["rude_claude_model"]
+        elif provider == rudometer.PROVIDER_CHATGPT:
+            model = self.settings["rude_chatgpt_model"]
+        elif provider == rudometer.PROVIDER_OPENROUTER:
+            model = self.settings["rude_openrouter_model"]
+        elif provider == rudometer.PROVIDER_OTHER:
+            api_key, model = self.settings["rude_other_api_key"], self.settings["rude_other_model"]
+            base_url = self.settings["rude_other_url"]
+
+        rater = rudometer.RudenessRater(provider, api_key, model, base_url, self.rude_accounts.get(provider))
+        text = rudometer.remove_names(text, [user, self.core.users.login_username])
+        threading.Thread(
+            target=self._rate_in_background, args=(rater, user, text, self.settings["message"]),
+            name="DeleechRudometer", daemon=True
+        ).start()
+
+    def _rate_in_background(self, rater, user, text, request_text):
+
+        from pynicotine.events import events
+
+        try:
+            score, reason = rater.rate(text, request_text)
+
+        except rudometer.RatingError as error:
+            events.invoke_main_thread(self._on_rating_failed, user, str(error), error.pause)
+
+        except Exception as error:
+            events.invoke_main_thread(self._on_rating_failed, user, f"unexpected error: {error!r}", 300)
+
+        else:
+            events.invoke_main_thread(self._on_rated, user, score, reason)
+
+    def _on_rating_failed(self, user, message, pause):
+
+        if self._is_unloaded:
+            return
+
+        if user is not None:
+            self._rude_paused_until = max(self._rude_paused_until, time.monotonic() + pause)
+
+        self.log("Rud-o-meter: could not rate %s: %s", ("the test" if user is None else f"reply of {user}", message))
+
+    def _on_rated(self, user, score, reason):
+
+        if self._is_unloaded:
+            return
+
+        if user is None:
+            self._rude_paused_until = 0
+            self.log("Rud-o-meter test: %s/10 (%s)", (score, reason))
+            return
+
+        if score < min(self.settings[key] for key in
+                       ("rude_show_from", "rude_strike_from", "rude_temp_ban_from", "rude_ban_from")):
+            self.log_debug("%s: rud-o-meter %s/10 (%s)", (user, score, reason))
+            return
+
+        is_trial = self.settings["rude_trial_mode"]
+        reaction = "shown"
+
+        if score >= self.settings["rude_ban_from"] and self._ban_for_rudeness(user, is_trial):
+            reaction = "would ban" if is_trial else "banned"
+
+        elif score >= self.settings["rude_temp_ban_from"] and not self.core.network_filter.is_user_banned(user):
+            days = self._ban_temporarily_for_rudeness(user, is_trial)
+            reaction = f"{'would ban' if is_trial else 'banned'} for {days} {'day' if days == 1 else 'days'}"
+
+        elif score >= self.settings["rude_strike_from"] and self._strike_for_rudeness(user, is_trial):
+            reaction = "would strike" if is_trial else "extra strike"
+
+        self.csr.execute("INSERT INTO rudeness(user, rated_at, score, reason, reaction) "
+                         "VALUES (?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ?, ?, ?)", [user, score, reason, reaction])
+        self.conn.commit()
+        self.log("%s: rud-o-meter %s/10 (%s) - %s", (user, score, reason, reaction))
+        self.trigger_ui_refresh()
+
+    def _ban_for_rudeness(self, user, is_trial):
+        """Returns False if the user is banned permanently already."""
+
+        self._ensure_strike_row(user)
+
+        if self.core.network_filter.is_user_banned(user):
+            self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND ban_end_date IS NOT NULL", [user])
+            if self.csr.fetchone() is None:
+                return False
+
+        if not is_trial:
+            # Bans without an end date are never lifted automatically
+            self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=NULL, last_state=NULL WHERE leecher=?", [user])
+            self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
+            self.conn.commit()
+            self.probed_users.pop(user, None)
+            self.core.network_filter.ban_user(user)
+
+        return True
+
+    def _ban_temporarily_for_rudeness(self, user, is_trial):
+        """Bans as long as the next ban for leeching would last. Returns the number of days."""
+
+        self._ensure_strike_row(user)
+        self.csr.execute("SELECT unban_count FROM strikes WHERE leecher=?", [user])
+        days = self.bans_2_days((self.csr.fetchone()[0] or 0) + 1)
+
+        if not is_trial:
+            self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=?, last_state=NULL WHERE leecher=?",
+                             [str(datetime.now() + timedelta(days=days)), user])
+            self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
+            self.conn.commit()
+            self.probed_users.pop(user, None)
+            self.core.network_filter.ban_user(user)
+
+        return days
+
+    def _strike_for_rudeness(self, user, is_trial):
+        """Returns False if strikes don't apply, because the user shares enough by now or is about to be banned anyway."""
+
+        state = self.probed_users.get(user, "")
+        is_active_leecher = not state or state == "pending_leecher" or state.startswith("processed_leecher")
+
+        if (not self.settings["auto_ban_leechers"] or not is_active_leecher
+                or self.core.network_filter.is_user_banned(user)):
+            return False
+
+        if not is_trial:
+            self._ensure_strike_row(user)
+            self.csr.execute("UPDATE strikes SET strikes=strikes+1, strikes_total=strikes_total+1, "
+                             "strikedate=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), "
+                             "laststrikedate=STRFTIME('%Y-%m-%d %H:%M:%f', 'now') WHERE leecher=?", [user])
+            self.conn.commit()
+            self.csr.execute("SELECT strikes FROM strikes WHERE leecher=?", [user])
+
+            if state and self.csr.fetchone()[0] >= self.settings["auto_ban_after"]:
+                self._start_final_check(user)
+
+        return True
+
+    def rudometer_command(self, args, **_unused):
+
+        if not args.strip():
+            return False
+
+        if self.settings["rude_provider"] == rudometer.PROVIDER_OFF:
+            self.output("Select an AI service in the DELEECH plugin settings first.")
+            return True
+
+        self.output("Rating the text, the result will appear in the log.")
+        self._start_rating(None, args)
+        return True
+
+    def _sign_in_to_ai_service(self, account, callback):
+        """Calls back in the main thread, with an error message or None."""
+
+        from pynicotine.events import events
+        from pynicotine.utils import open_uri
+
+        def sign_in():
+            error_message = None
+
+            try:
+                account.sign_in(lambda url: events.invoke_main_thread(open_uri, url))
+            except rudometer.RatingError as error:
+                error_message = str(error)
+            except Exception as error:
+                error_message = f"unexpected error: {error!r}"
+
+            events.invoke_main_thread(on_finished, error_message)
+
+        def on_finished(error_message):
+            if self._is_unloaded:
+                return
+
+            if error_message is None:
+                self._rude_paused_until = 0
+
+            self.log("Rud-o-meter: %s", error_message or f"signed in to {account.name}")
+            callback(error_message)
+
+        threading.Thread(target=sign_in, name="DeleechSignIn", daemon=True).start()
+
+    def _sign_out_of_ai_service(self, account):
+
+        from pynicotine.events import events
+
+        def sign_out():
+            hint = account.sign_out()
+            events.invoke_main_thread(self.log, "Rud-o-meter: signed out of %s. %s", (account.name, hint))
+
+        threading.Thread(target=sign_out, name="DeleechSignOut", daemon=True).start()
+
+    def _inject_rudometer_ui(self, dialog):
+
+        for option_name in ("rude_claude_api_key", "rude_other_api_key"):
+            dialog.option_widgets[option_name].set_visibility(False)
+
+        for account in self.rude_accounts.values():
+            self._add_account_row(dialog.primary_container, account)
+
+    def _add_account_row(self, container, account):
+
+        from gi.repository import Gtk
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, visible=True)
+        label = Gtk.Label(xalign=0, hexpand=True, wrap=True, visible=True)
+        button = Gtk.Button(valign=Gtk.Align.CENTER, visible=True)
+
+        def update(message=None):
+            label.set_text(message or account.status)
+            button.set_label(f"Sign out of {account.name}" if account.is_signed_in else f"Continue with {account.name}")
+            button.set_sensitive(not account.is_signing_in)
+
+        def on_finished(error_message):
+            # The dialog may have been closed or loaded again in the meantime
+            if row.get_parent() is not None:
+                update(error_message)
+
+        def on_clicked(_button):
+            button.set_sensitive(False)
+
+            if account.is_signed_in:
+                self._sign_out_of_ai_service(account)
+                label.set_text(f"Signed out of {account.name}.")
+                return
+
+            label.set_text("Please continue in your web browser...")
+            self._sign_in_to_ai_service(account, on_finished)
+
+        button.connect("clicked", on_clicked)
+        update()
+        self._pack_widget(row, label)
+        self._pack_widget(row, button)
+        self._pack_widget(container, row)
+
+    # -------------------------------------------------------------------------
     # Configuration Dialog Backup Hook
     # -------------------------------------------------------------------------
 
@@ -1094,6 +1523,7 @@ class Plugin(BasePlugin):
                 try:
                     p_name = getattr(self, "internal_name", "DELEECH")
                     if plugin_name in ("DELEECH", p_name, "deleech"):
+                        self._inject_rudometer_ui(dlg)
                         self._inject_configuration_backup_ui(dlg)
                 except Exception as e:
                     self.log_debug("Failed to inject backup UI in PluginSettings: %s", e)
@@ -1378,6 +1808,12 @@ class Plugin(BasePlugin):
                 "title": "Last Activity",
                 "width": 160,
             },
+            "rudeness": {
+                "column_type": "text",
+                "title": "Rud-o-meter",
+                "width": 150,
+                "sort_column": "rudeness_data" if has_gobject else "rudeness",
+            },
         }
 
         if has_gobject:
@@ -1385,6 +1821,7 @@ class Plugin(BasePlugin):
             columns["strikes_total_data"] = {"data_type": GObject.TYPE_UINT}
             columns["uploaded_data"] = {"data_type": GObject.TYPE_UINT64}
             columns["unbans_data"] = {"data_type": GObject.TYPE_UINT}
+            columns["rudeness_data"] = {"data_type": GObject.TYPE_UINT}
 
         # Seed and ensure config.sections["columns"]["deleech"] exists for persistence
         try:
@@ -1644,6 +2081,10 @@ class Plugin(BasePlugin):
             db_rows = self.csr.fetchall()
             quota_mb = self.settings.get("leecher_quota_mb", 200)
 
+            # Highest score of each user, the latest one if there are several
+            self.csr.execute("SELECT user, score, reaction FROM rudeness ORDER BY score, id")
+            rudeness = {user: (score, reaction) for user, score, reaction in self.csr.fetchall()}
+
             records = {}
             total_banned = 0
             total_mb = 0.0
@@ -1731,17 +2172,18 @@ class Plugin(BasePlugin):
             visible_users = set()
             column_ids = [
                 "user", "status", "strikes", "strikes_total",
-                "uploaded", "ban_expiry", "unbans", "last_activity"
+                "uploaded", "ban_expiry", "unbans", "last_activity", "rudeness"
             ]
             has_hidden = hasattr(self.treeview, "_column_ids") and "strikes_data" in self.treeview._column_ids
             if has_hidden:
-                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data"])
+                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data", "rudeness_data"])
 
             for user, data in records.items():
                 if filter_query and filter_query not in user.lower() and filter_query not in data["status"].lower():
                     continue
 
                 visible_users.add(user)
+                score, reaction = rudeness.get(user, (0, ""))
                 row_values = [
                     str(data["user"]),
                     str(data["status"]),
@@ -1751,6 +2193,7 @@ class Plugin(BasePlugin):
                     str(data["ban_expiry"]),
                     str(data["unbans"]),
                     str(data["last_activity"]),
+                    f"{score}/10 ({reaction})" if reaction else "-",
                 ]
                 if has_hidden:
                     row_values.extend([
@@ -1758,6 +2201,7 @@ class Plugin(BasePlugin):
                         int(data.get("strikes_total", 0)),
                         int(data.get("uploaded_raw_kb", 0)),
                         int(data.get("unbans", 0)),
+                        int(score),
                     ])
 
                 if user in self.treeview.iterators:
@@ -1847,6 +2291,7 @@ class Plugin(BasePlugin):
                     "UPDATE strikes SET strikes=0, strikedate=NULL, mb_uploaded=0, last_state=NULL WHERE leecher=?",
                     [user]
                 )
+                self.csr.execute("DELETE FROM rudeness WHERE user=?", [user])
                 self.conn.commit()
                 if user in self.probed_users:
                     self.probed_users[user] = "okay"

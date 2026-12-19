@@ -150,6 +150,39 @@ Default value:
 
 - `leecher_quota_mb = 200`
 
+### Rud-o-meter (AI rating of rude replies)
+
+Some users answer a warning with insults. The rud-o-meter lets a web AI service rate these replies from 0 (friendly) to 10 (threats or hate), and reacts to the score. It is **off by default**, and starts in **trial mode**, which only shows what would have happened.
+
+| Score | Meaning | Default reaction |
+|---|---|---|
+| 0-3 | friendly, annoyed or curt | none |
+| 4-5 | rude, dismissive, mocking | extra strike |
+| 6 | hostile, open contempt | temporary ban, unless already banned |
+| 7-8 | personal insults | permanent ban |
+| 9-10 | threats, hate | permanent ban |
+
+Replies with a score of 4 or more are also shown in the monitor tab. Each limit can be changed; if a score reaches several limits, only the most severe reaction applies. A temporary ban lasts as long as the next ban for leeching would, and turns into a permanent one if the user gets a score of 7 or more. Extra strikes count like the strikes for warnings, so they can trigger the final share check and a ban. They are not added if automatic banning is disabled, or if the user shares enough by now or is already banned. Permanent bans can be lifted with **Unban Selected**.
+
+**Choosing a service** (`rude_provider`):
+
+- **Claude (API key)**: billed per use. Claude subscriptions can't be used, since Anthropic does not allow that for third-party apps.
+- **ChatGPT (subscription)**: uses the allowance included in your ChatGPT plan. This needs a paid plan (Go, Plus, Pro or Business), free accounts don't work. Select **Continue with ChatGPT** at the end of the plugin settings to sign in.
+- **OpenRouter (sign in)**: one account for many AI models, including Claude. Select **Continue with OpenRouter** at the end of the plugin settings; there is no API key to enter. Most models need prepaid credit. Some are free, but their providers may store the messages or use them for training.
+- **Other web service (API key)**: any service with an OpenAI compatible chat completions API. Set its address, API key and model.
+
+Enter `/rudometer <text>` in any chat to test the setup. The result appears in the log, and the text is not sent to anyone but the AI service.
+
+**Privacy and cost:**
+
+- Only private messages from users who were warned in the last 14 days are rated, never those of buddies.
+- The text of these messages and your warning message are sent to the selected service. Both usernames are replaced with `[name]`.
+- Only score, reason and reaction are stored, not the message itself. They are deleted after 90 days.
+- Lines sent within 10 seconds are rated together, with at most 10 ratings per user and 100 in total per day.
+- API keys are stored unencrypted in the Nicotine+ configuration file, and sign-ins in `deleech_chatgpt.json` and `deleech_openrouter.json` in the Nicotine+ data folder. Don't share these files.
+
+If a rating fails, nothing happens to the user. After an error, ratings pause for a while and the reason is logged.
+
 ---
 
 ## Configuration
@@ -174,6 +207,19 @@ The plugin defines the following user-facing settings:
 | `verified_cache_days` | `14` | Days to cache verified peers who meet share thresholds (0 to disable) |
 | `show_ui_tab` | `True` | Displays dedicated DELEECH Monitor tab in main window |
 | `debug_log` | `False` | Enables debug logging |
+| `rude_provider` | `Off` | AI service for the rud-o-meter |
+| `rude_trial_mode` | `True` | Only shows what the rud-o-meter would do |
+| `rude_show_from` | `4` | Score from which replies are shown in the monitor tab |
+| `rude_strike_from` | `4` | Score from which an extra strike is added (11 = never) |
+| `rude_temp_ban_from` | `6` | Score from which users are banned temporarily, unless already banned (11 = never) |
+| `rude_ban_from` | `7` | Score from which users are banned permanently (11 = never) |
+| `rude_claude_api_key` | empty | Claude API key; if empty, `ANTHROPIC_API_KEY` is used |
+| `rude_claude_model` | `claude-opus-5-5` | Claude model (Haiku 5.5, Sonnet 5.5, Opus 5.5 or Fable 5.2) |
+| `rude_chatgpt_model` | empty | ChatGPT model; if empty, the first one available for your plan |
+| `rude_openrouter_model` | `anthropic/claude-haiku-5.5` | OpenRouter model |
+| `rude_other_url` | empty | Address of another web service |
+| `rude_other_api_key` | empty | API key of that service |
+| `rude_other_model` | empty | Model of that service |
 
 ---
 
@@ -186,7 +232,7 @@ When `show_ui_tab` is enabled, DELEECH embeds a dedicated tab directly into the 
 - **Search & Filter**: Real-time username filtering via a search entry; filter text is persisted across restarts.
 - **Interactive Management Actions**:
   - **Refresh**: Re-queries the SQLite database and updates the view instantly.
-  - **Reset Strikes**: Clears active strikes and warnings for the selected user, giving them a fresh start.
+  - **Reset Strikes**: Clears active strikes and warnings for the selected user, giving them a fresh start. Rud-o-meter results are removed as well.
   - **Unban Selected**: Immediately lifts the network filter ban for the selected user and resets ban expiry.
   - **Browse Shares**: Opens Nicotine+'s native share browser for the selected user to manually inspect their files.
   - **Right-Click Menu**: Reset Strikes plus Nicotine+'s standard *User Actions* submenu (profile, message, browse, buddy, ban/ignore, IP).
@@ -206,7 +252,7 @@ The file is created in the Nicotine+ data folder returned by `config.get_user_fo
 
 ### Database Engine Hardening
 - **WAL Mode (`PRAGMA journal_mode = WAL`)**: Enables non-blocking, concurrent database operations, preventing UI pauses during active file transfers.
-- **Native Schema Versioning (`PRAGMA user_version = 4`)**: Embeds the migration version directly in the database header, making database upgrades independent of config file states.
+- **Native Schema Versioning (`PRAGMA user_version = 5`)**: Embeds the migration version directly in the database header, making database upgrades independent of config file states.
 
 ### Table: `strikes`
 
@@ -237,6 +283,16 @@ Caches peers whose shared files and folders satisfy all requirements:
 - `verified_at` — timestamp of verification
 
 When a verified peer queues an upload, DELEECH recognizes them immediately within the `verified_cache_days` window (default: 14 days), bypassing redundant Soulseek server queries. If a user receives a strike or ban in the future, their entry is immediately evicted from the cache.
+
+### Table: `rudeness`
+
+Stores rud-o-meter results for 90 days:
+
+- `user` — username
+- `rated_at` — timestamp of the rating
+- `score` — 0 to 10
+- `reason` — short explanation by the AI
+- `reaction` — `shown`, `extra strike`, `banned for <n> days` or `banned`; in trial mode `would strike`, `would ban for <n> days` or `would ban`
 
 ### State Machine Rehydration
 
@@ -302,6 +358,7 @@ DELEECH/
 ├── README.md
 └── DELEECH/
     ├── __init__.py
+    ├── deleech_rudometer.py
     └── PLUGININFO
 ```
 
@@ -316,6 +373,7 @@ The plugin is built around Nicotine+ plugin callbacks and APIs such as:
 - `upload_started_notification()`
 - `user_stats_notification()`
 - `user_status_notification()`
+- `incoming_private_chat_notification()`
 - `core.users.request_user_stats()`
 - `core.userbrowse.request_user_shares()`
 - `core.network_filter.ban_user()`
@@ -331,6 +389,7 @@ So this is not a standalone Python utility; it is a Nicotine+ plugin that depend
 2. **Interception occurs at transfer start.** Warnings, strikes, and bans take effect when an upload starts (`upload_started_notification`), stopping repeat offenders before they download files.
 3. **Suspicious-user heuristics are opinionated.** Some legitimate users with round-number statistics may be forced into additional verification.
 4. **The plugin depends on filesystem access to the transferred file path** in order to calculate the completed upload size.
+5. **AI ratings can be wrong**, especially for irony and slang. Check the results in trial mode before letting the rud-o-meter ban anyone.
 
 ---
 

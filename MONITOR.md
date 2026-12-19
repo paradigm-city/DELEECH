@@ -268,6 +268,7 @@ flowchart LR
 | `ban_expiry` | **Ban Expiry** | Text | 160 px | Self | ISO timestamp when ban unlocks (or `-` if not banned). |
 | `unbans` | **Unbans** | Number | 75 px | `unbans_data` (UINT) | Number of times the peer has been unbanned. |
 | `last_activity`| **Last Activity**| Text | 160 px | Self | Timestamp of most recent strike, scan, or session event. |
+| `rudeness` | **Rud-o-meter** | Text | 150 px | `rudeness_data` (UINT) | Highest rudeness score of the last 90 days and the reaction to it (or `-`). |
 
 ### 5.2 Persistence of Sort & Column Preferences
 
