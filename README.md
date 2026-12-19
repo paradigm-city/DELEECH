@@ -78,6 +78,7 @@ The plugin checks against curated known scraper/bot fake share profiles:
 - `(500, 50)` — 10:1 round profile
 - `(250, 25)` — 10:1 round profile
 - `(100, 10)` — 10:1 minimal fake share profile
+- `(50, 10)` — Bots with random names of 12 capitals and digits
 - More folders than files when `num_folders > 5` (empty folder dummy generation)
 - More than `2000 files per folder` (unusually flat single-folder dump)
 
@@ -135,6 +136,20 @@ The progression mode is configurable via `ban_progression` (`fibonacci` or `expo
 ```text
 ban_days = int(10 ** (unban_count / 5))
 ```
+
+### Username patterns
+
+Bots often have generated names, take a single file and never come back, so warnings don't help against them. Users whose name matches one of the `banned_name_patterns` are banned as soon as they queue a file.
+
+The plugin also looks for new patterns, at startup and once a day. It compares the names of all leechers found so far with those of users who share enough, and looks for three types of names:
+
+- random characters of a fixed length, such as `K7QX2M9VB4TZ`
+- a fixed word followed by random characters or a number, such as `example_0a1b2c3d4e5f6a7b`
+- words combined with a number of fixed length, such as `paperPigeon1234`
+
+A pattern is suggested if at least 5 leechers match, at most 2% of all matching users share enough, and this is unlikely to be a coincidence. Each suggestion is logged once, with the number of matching users and some examples. Enter `/namepatterns` in any chat to see all current suggestions; only you can see the result.
+
+Patterns are never added automatically. Check the examples, then copy the pattern to the plugin settings if you agree.
 
 ### Automatic unban
 
@@ -363,6 +378,7 @@ DELEECH/
 ├── README.md
 └── DELEECH/
     ├── __init__.py
+    ├── deleech_patterns.py
     ├── deleech_rudometer.py
     └── PLUGININFO
 ```

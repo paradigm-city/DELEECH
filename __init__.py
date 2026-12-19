@@ -18,6 +18,7 @@ import re
 import threading
 import time
 
+import deleech_patterns as name_patterns
 import deleech_rudometer as rudometer
 
 class Plugin(BasePlugin):
@@ -46,6 +47,7 @@ class Plugin(BasePlugin):
         (500, 50),    # 10:1 round profile
         (250, 25),    # 10:1 round profile
         (100, 10),    # 10:1 minimal fake share profile
+        (50, 10),     # Bots with random names of 12 capitals and digits
     }
 
     def __init__(self, *args, **kwargs):
@@ -74,6 +76,7 @@ class Plugin(BasePlugin):
             "show_ui_tab": True,
             "debug_log": False,
             "schema_version": 5,
+            "logged_name_patterns": [],
             "banned_name_patterns": "^LeecherNameHere",
             "rude_provider": rudometer.PROVIDER_OFF,
             "rude_trial_mode": True,
@@ -234,6 +237,10 @@ class Plugin(BasePlugin):
                 "callback": self.rudometer_command,
                 "description": "Test the DELEECH rud-o-meter with a text, without consequences for anyone",
                 "parameters": ["<text>"]
+            },
+            "namepatterns": {
+                "callback": self.name_patterns_command,
+                "description": "Suggest DELEECH username patterns for bots, based on the leechers found so far"
             }
         }
 
@@ -687,6 +694,62 @@ class Plugin(BasePlugin):
             self._init_ui()
 
         self._start_periodic_refresh()
+        self._log_name_patterns()
+
+        from pynicotine.events import events
+        events.schedule(delay=24 * 3600, callback=self._log_name_patterns, repeat=True)
+
+    def _suggest_name_patterns(self):
+        """Looks for types of names that are common among leechers, but not among users who share enough."""
+
+        recent = (datetime.now() - timedelta(days=name_patterns.RECENT_DAYS)).strftime("%Y-%m-%d")
+
+        # One strike and no further downloads: most likely took a single file
+        self.csr.execute("SELECT leecher, COALESCE(laststrikedate, '') >= ?, "
+                         "COALESCE(strikes_total, 0) = 1 AND COALESCE(mb_uploaded, 0) = 0 "
+                         "FROM strikes WHERE strikes_total > 0", [recent])
+        leechers = [name_patterns.Leecher(*row) for row in self.csr.fetchall()]
+
+        # Users accepted with numbers that are known to be fake don't count as sharers
+        self.csr.execute("SELECT user, num_files, num_folders FROM verified_peers")
+        sharers = {user for user, *counts in self.csr.fetchall() if tuple(counts) not in self.SUSPICIOUS_PATTERNS}
+        sharers.update(self.core.buddies.users)
+
+        return name_patterns.suggest_patterns(leechers, sharers, self._banned_patterns)
+
+    @staticmethod
+    def _describe_name_pattern(suggestion):
+        return (f"{suggestion.pattern} matches {suggestion.num_leechers} leechers "
+                f"({suggestion.num_one_file} of them took only one file) and {suggestion.num_sharers} sharing users, "
+                f"for example {', '.join(suggestion.examples)}")
+
+    def _log_name_patterns(self):
+        """Logs new suggestions, each of them only once."""
+
+        if self._is_unloaded:
+            return
+
+        try:
+            for suggestion in self._suggest_name_patterns():
+                if suggestion.pattern not in self.settings["logged_name_patterns"]:
+                    self.settings["logged_name_patterns"].append(suggestion.pattern)
+                    self.log("Possible bot names found: %s. To ban them, add the pattern in the plugin settings.",
+                             self._describe_name_pattern(suggestion))
+        except Exception as e:
+            self.log("Failed to look for username patterns: %s", e)
+
+    def name_patterns_command(self, _args, **_unused):
+
+        suggestions = self._suggest_name_patterns()
+
+        if not suggestions:
+            self.output("No username patterns to suggest, apart from those in the DELEECH plugin settings.")
+            return
+
+        self.output("Possible bot names. To ban them, add the pattern in the DELEECH plugin settings:")
+
+        for suggestion in suggestions:
+            self.output(self._describe_name_pattern(suggestion))
 
     def _compile_banned_patterns(self):
         self._banned_patterns = []
@@ -854,7 +917,7 @@ class Plugin(BasePlugin):
             if is_suspect:
                 is_user_accepted = False
                 force_user_check = True
-                self.log_debug("%s: suspect server stats, requesting peer shares to verify", user)
+                self.log_debug("%s: suspect server stats, not accepting them without verification", user)
             else:
                 is_user_accepted = (meets_counts and meets_size)
                 force_user_check = False
