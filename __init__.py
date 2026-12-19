@@ -66,6 +66,16 @@ class Plugin(BasePlugin):
         (50, 10),     # Bots with random names of 12 capitals and digits
     }
 
+    STATE_DESCRIPTIONS = {
+        "requesting_stats": "Checking",
+        "requesting_shares": "Checking share list",
+        "pending_leecher": "Leecher, warning at next upload",
+        "check_before_ban": "Final check before ban",
+        "pending_ban": "Ban at next upload",
+        "leecher_exceeded_quota": "Quota exceeded",
+        "okay": "Okay"
+    }
+
     def __init__(self, *args, **kwargs):
 
         super().__init__(*args, **kwargs)
@@ -838,7 +848,7 @@ class Plugin(BasePlugin):
         if shared_size > 0:
             min_mb = self.settings.get("min_shared_mb", 0)
             if min_mb > 0 and (shared_size / (1024 * 1024)) < min_mb:
-                self.log_debug("%s: suspect, total shared volume too small (%1.1f MB < %d MB)",
+                self.log_debug("%s: suspicious, total shared volume too small (%1.1f MB < %d MB)",
                                (user, shared_size / (1024 * 1024), min_mb))
                 return True
 
@@ -846,7 +856,7 @@ class Plugin(BasePlugin):
             if min_avg_kb > 0 and files > 0:
                 avg_kb = (shared_size / files) / 1024
                 if avg_kb < min_avg_kb:
-                    self.log_debug("%s: suspect, average file size too small (%1.1f KB < %d KB)",
+                    self.log_debug("%s: suspicious, average file size too small (%1.1f KB < %d KB)",
                                    (user, avg_kb, min_avg_kb))
                     return True
 
@@ -855,19 +865,19 @@ class Plugin(BasePlugin):
         if source == "server":
             # Match against curated suspicious patterns (e.g., 1000/50, 2000/100, 500/25, 100/50)
             if (num_files, num_folders) in self.SUSPICIOUS_PATTERNS:
-                self.log_debug("%s: matches known suspicious pattern (%d files, %d folders)",
+                self.log_debug("%s: suspicious, numbers typical for bots (%d files in %d folders)",
                                (user, num_files, num_folders))
                 return True
 
             # More folders than files when folders > 5 indicates empty/dummy directories
             if folders > 5 and files < folders:
-                self.log_debug("%s: suspect ratio, more folders than files (%d files in %d folders)",
+                self.log_debug("%s: suspicious, more folders than files (%d files in %d folders)",
                                (user, files, folders))
                 return True
 
             # Flat single-folder dump anomaly
             if ratio > 2000:
-                self.log_debug("%s: suspect ratio, dense single-folder dump (> 2000 files/folder)", user)
+                self.log_debug("%s: suspicious, more than 2000 files per folder", user)
                 return True
 
         return False
@@ -946,7 +956,6 @@ class Plugin(BasePlugin):
             if is_suspect:
                 is_user_accepted = False
                 force_user_check = True
-                self.log_debug("%s: suspect server stats, not accepting them without verification", user)
             else:
                 is_user_accepted = (meets_counts and meets_size)
                 force_user_check = False
@@ -967,10 +976,9 @@ class Plugin(BasePlugin):
             return
         else:
             # user was not accepted or buddy - check if a ban is pending
-            self.log_debug("%s: NOT okay, sharing %s files in %s folders (%s).",
-                           (user, num_files, num_folders, source))
             if self.probed_users[user] == "check_before_ban":
-                self.log_debug("%s: arming a pending ban", user)
+                self.log_debug("%s: still not sharing enough (%s files in %s folders), ban at next upload",
+                               (user, num_files, num_folders))
                 self.probed_users[user] = "pending_ban"
                 try:
                     self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["pending_ban", user])
@@ -982,6 +990,8 @@ class Plugin(BasePlugin):
 
         if not (self.probed_users[user].startswith("requesting") or self.probed_users[user] == "check_before_ban"):
             # We already dealt with the user this session
+            self.log_debug("%s: already known as leecher, no change (%s)",
+                           (user, self._describe_state(self.probed_users[user])))
             return
 
         self.csr.execute("SELECT strikes, last_state FROM strikes WHERE leecher=?", [user])
@@ -991,12 +1001,13 @@ class Plugin(BasePlugin):
             strikes, last_state = row
             resumed_state = last_state if (last_state and last_state.startswith("processed_leecher")) else "processed_leecher01"
             self.probed_users[user] = resumed_state
-            self.log_debug("%s: returning leecher, resuming state as %s", (user, resumed_state))
+            self.log_debug("%s: known leecher from earlier, continuing with warnings%s",
+                           (user, self._describe_strikes(strikes)))
             self.trigger_ui_refresh()
             return
 
         if (num_files <= 0 or num_folders <= 0 or force_user_check) and self.probed_users[user] != "requesting_shares":
-            self.log_debug("%s: verifying actual shares directly from peer…", user)
+            self.log_debug("%s: needs verification, requesting share list", user)
             self.probed_users[user] = "requesting_shares"
             # Silence alone doesn't count against users, only together with too few files or numbers typical for bots
             is_plausible = (meets_counts and meets_size and (num_files, num_folders) not in self.SUSPICIOUS_PATTERNS)
@@ -1004,20 +1015,14 @@ class Plugin(BasePlugin):
             self.trigger_ui_refresh()
             return
 
-        log_message = ("%s: leecher detected, sharing %s files in %s folders. Going to %s leecher when transfer starts.")
-
-        if self.settings["message"]:
-            notification_type = "message"
-        else:
-            notification_type = "log"
-
         self.probed_users[user] = "pending_leecher"
         try:
             self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["pending_leecher", user])
             self.conn.commit()
         except Exception:
             pass
-        self.log_debug(log_message, (user, num_files, num_folders, notification_type))
+        self.log_debug("%s: not sharing enough (%s files in %s folders), treated as leecher, warning at next upload",
+                       (user, num_files, num_folders))
         self.trigger_ui_refresh()
 
     def _accept_user(self, user, num_files, num_folders, shared_size, source):
@@ -1104,6 +1109,7 @@ class Plugin(BasePlugin):
             self._warn_leecher(user)
         else:
             self.probed_users[user] = "pending_leecher"
+            self.log_debug("%s: treated as leecher, warning at next upload", user)
 
         self.trigger_ui_refresh()
 
@@ -1366,7 +1372,7 @@ class Plugin(BasePlugin):
         if user not in self.probed_users:
             return
 
-        self.log_debug("%s: upload started - status %s", (user, self.probed_users[user]))
+        self.log_debug("%s: upload started - status: %s", (user, self._describe_state(self.probed_users[user])))
 
         share_request = self._share_requests.get(user)
 
@@ -1409,7 +1415,6 @@ class Plugin(BasePlugin):
             self._warn_leecher(user)
 
         elif self.probed_users[user].startswith("processed_leecher"):
-            self.log_debug("%s: %s", (user, self.probed_users[user]))
             llevel = int(self.probed_users[user][-2:])
             if llevel < self.settings["msg_repeat_after"] - 1:
                 llevel += 1
@@ -2040,7 +2045,7 @@ class Plugin(BasePlugin):
             "status": {
                 "column_type": "text",
                 "title": "Status",
-                "width": 140,
+                "width": 210,
             },
             "strikes": {
                 "column_type": "number",
@@ -2337,6 +2342,20 @@ class Plugin(BasePlugin):
         except Exception:
             pass
 
+    @staticmethod
+    def _describe_strikes(strikes):
+        if not strikes:
+            return ""
+        return f" ({strikes} {'strike' if strikes == 1 else 'strikes'})"
+
+    def _describe_state(self, state, strikes=0):
+        """Wording for the internal states, used in both the monitor and the log."""
+
+        if state.startswith("processed_leecher"):
+            return "Leecher, warned" + self._describe_strikes(strikes)
+
+        return self.STATE_DESCRIPTIONS.get(state, state)
+
     def refresh_ui(self):
         if not self.treeview or not self.ui_page:
             return
@@ -2366,27 +2385,11 @@ class Plugin(BasePlugin):
                     total_banned += 1
 
                 if is_banned:
-                    status_str = "Banned"
+                    status_str = "Banned temporarily" if ban_end else "Banned permanently"
                 elif user in self.probed_users:
-                    st = self.probed_users[user]
-                    if st == "pending_ban":
-                        status_str = "Pending Ban"
-                    elif st == "check_before_ban":
-                        status_str = "Final Audit Before Ban"
-                    elif st == "leecher_exceeded_quota":
-                        status_str = "Quota Exceeded"
-                    elif st.startswith("processed_leecher"):
-                        status_str = f"Warned ({strikes} strikes)"
-                    elif st == "pending_leecher":
-                        status_str = "Warning Pending"
-                    elif st == "requesting_shares":
-                        status_str = "Auditing Shares"
-                    elif st == "okay":
-                        status_str = "Okay"
-                    else:
-                        status_str = st
+                    status_str = self._describe_state(self.probed_users[user], strikes)
                 else:
-                    status_str = last_st or (f"Warned ({strikes} strikes)" if strikes > 0 else "Inactive")
+                    status_str = "Inactive" + self._describe_strikes(strikes)
 
                 records[user] = {
                     "user": user,
@@ -2403,17 +2406,9 @@ class Plugin(BasePlugin):
             # Also display users currently being probed in this session
             for user, st in self.probed_users.items():
                 if user not in records and st != "okay":
-                    if st == "requesting_stats":
-                        st_str = "Requesting Stats"
-                    elif st == "requesting_shares":
-                        st_str = "Auditing Shares"
-                    elif st == "pending_leecher":
-                        st_str = "Warning Pending"
-                    else:
-                        st_str = st
                     records[user] = {
                         "user": user,
-                        "status": st_str,
+                        "status": self._describe_state(st),
                         "strikes": 0,
                         "strikes_total": 0,
                         "uploaded": f"0.0 / {quota_mb} MB",

@@ -262,7 +262,7 @@ The plugin defines the following user-facing settings:
 When `show_ui_tab` is enabled, DELEECH embeds a dedicated tab directly into the Nicotine+ main window.
 
 ### Features
-- **Live User Monitor**: Visual `TreeView` displaying tracked leechers, current status (`BANNED`, `Pending Ban`, `Warned`, `Auditing Shares`), active/lifetime strikes, uploaded data vs. quota (`mb_uploaded / quota_mb`), ban expiration date, unban count, and last strike timestamp.
+- **Live User Monitor**: Visual `TreeView` displaying tracked leechers, current status (such as `Banned temporarily`, `Ban at next upload`, `Leecher, warned` or `Checking share list`), active/lifetime strikes, uploaded data vs. quota (`mb_uploaded / quota_mb`), ban expiration date, unban count, and last strike timestamp.
 - **Search & Filter**: Real-time username filtering via a search entry; filter text is persisted across restarts.
 - **Interactive Management Actions**:
   - **Refresh**: Re-queries the SQLite database and updates the view instantly.
@@ -359,7 +359,7 @@ DELEECH manages safety backups in the `deleech_backups/` subfolder inside the Ni
 DELEECH includes an integrated GTK4 / Adwaita monitor tab docked directly into the main Nicotine+ window notebook.
 
 ### Features
-- **Live Surveillance**: Shows real-time leecher states (`Warned`, `Pending Ban`, `Auditing Shares`, `BANNED`, `Quota Exceeded`).
+- **Live Surveillance**: Shows real-time leecher states (such as `Leecher, warned`, `Ban at next upload`, `Checking share list`, `Banned permanently` or `Quota exceeded`).
 - **Metrics Summary**: Live counter for tracked peers, active bans, and cumulative bandwidth consumed by leechers.
 - **Auto-Refreshing UI**: The tracking list and metrics automatically refresh at configurable intervals (default: 30 seconds) via a background GLib timer, ensuring you always see up-to-date ban timers and status without manual interaction.
 - **Accurate Numeric Sorting**: Backed by typed GObject columns (`UINT`, `UINT64`) so strikes, upload sizes, and unban counts sort accurately instead of alphabetically.

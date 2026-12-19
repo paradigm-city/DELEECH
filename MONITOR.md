@@ -16,11 +16,11 @@ By providing transparent inspection and real-time feedback, the monitor eliminat
 |  [Filter: text...   ]       [Refresh] [Browse Shares] [Unban Selected] [Reset Strikes] [Revert DB Backup]         |
 |  Tracked Leechers: 42 | Currently Banned: 3 | Cumulative Upload: 1,248.5 MB                                      |
 +-------------------------------------------------------------------------------------------------------------------+
-| Leecher    | Status            | Strikes | Total | Uploaded / Quota | Ban Expiry         | Unbans  |
-+------------+-------------------+---------+-------+------------------+--------------------+---------+
-| BadUser01  | BANNED            |    3    |   5   | 204.2 / 200 MB   | 2026-09-18 14:22   |    1    |
-| SneakyPeer | Auditing Shares   |    1    |   1   |  45.0 / 200 MB   | -                  |    0    |
-| HeavyLeech | Warned (2 strikes)|    2    |   2   | 188.0 / 200 MB   | -                  |    0    |
+| Leecher    | Status                          | Strikes | Total | Uploaded / Quota | Ban Expiry         | Unbans  |
++------------+---------------------------------+---------+-------+------------------+--------------------+---------+
+| BadUser01  | Banned temporarily              |    3    |   5   | 204.2 / 200 MB   | 2026-09-18 14:22   |    1    |
+| SneakyPeer | Checking share list             |    1    |   1   |  45.0 / 200 MB   | -                  |    0    |
+| HeavyLeech | Leecher, warned (2 strikes)     |    2    |   2   | 188.0 / 200 MB   | -                  |    0    |
 +----------------------------------------------------------------------------------------------------+
 ```
 
@@ -220,7 +220,7 @@ flowchart LR
     subgraph ListStoreRecord["Gtk.ListStore Row"]
         subgraph DisplayCols["Human-Visible Text Columns"]
             ColUser["'BadUser'"]
-            ColStatus["'Warned (3 strikes)'"]
+            ColStatus["'Leecher, warned (3 strikes)'"]
             ColStrikesText["'3'"]
             ColTotalText["'7'"]
             ColUpText["'128.5 / 200 MB'"]
@@ -261,7 +261,7 @@ flowchart LR
 | Column ID | Visible Header | Type | Width | Sort Column | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `user` | **Leecher** | Text | 150 px | Self (Ascending) | Peer username; acts as unique row iterator key. |
-| `status` | **Status** | Text | 140 px | Self | Current enforcement status or state machine badge. |
+| `status` | **Status** | Text | 210 px | Self | Current enforcement status or state machine badge. |
 | `strikes` | **Strikes** | Number | 75 px | `strikes_data` (UINT) | Current warning strikes count (default sort: Descending). |
 | `strikes_total`| **Total Strikes** | Number | 95 px | `strikes_total_data` (UINT) | Cumulative lifetime strike count. |
 | `uploaded` | **Uploaded / Quota**| Text | 140 px | `uploaded_data` (UINT64) | Bandwidth transferred vs configured leecher limit (in MB). |
@@ -360,16 +360,16 @@ stateDiagram-v2
 
 | State Machine State | Displayed Badge in Monitor | Condition |
 | :--- | :--- | :--- |
-| `is_banned == 1` | `BANNED` | User is currently banned in `core.network_filter`. |
-| `pending_ban` | `Pending Ban` | Final warning issued; ban will trigger on next transfer start. |
-| `check_before_ban` | `Final Audit Before Ban` | User is undergoing last-chance direct peer share audit before ban. |
-| `leecher_exceeded_quota` | `Quota Exceeded` | User exceeded maximum allowed bandwidth transfer without sharing. |
-| `processed_leecher<nn>` | `Warned (<n> strikes)` | User has received warnings and accumulated strikes. |
-| `pending_leecher` | `Warning Pending` | Identified as non-sharing; warning message queued. |
-| `requesting_shares` | `Auditing Shares` | Inspecting peer's shared directories directly. |
-| `requesting_stats` | `Requesting Stats` | Fetching initial stats from Soulseek server. |
+| `is_banned == 1` | `Banned temporarily` or `Banned permanently` | User is currently banned in `core.network_filter`. Permanent bans have no `ban_end_date`. |
+| `pending_ban` | `Ban at next upload` | Final warning issued; ban will trigger on next transfer start. |
+| `check_before_ban` | `Final check before ban` | User is undergoing last-chance direct peer share audit before ban. |
+| `leecher_exceeded_quota` | `Quota exceeded` | User exceeded maximum allowed bandwidth transfer without sharing. |
+| `processed_leecher<nn>` | `Leecher, warned (<n> strikes)` | User has received warnings and accumulated strikes. |
+| `pending_leecher` | `Leecher, warning at next upload` | Identified as non-sharing; warning message queued. |
+| `requesting_shares` | `Checking share list` | Inspecting peer's shared directories directly. |
+| `requesting_stats` | `Checking` | Fetching initial stats from Soulseek server. |
 | `okay` | `Okay` | Peer satisfies sharing requirements. |
-| DB record (no active state) | `Warned (<n> strikes)` or `Inactive` | Historical record stored in SQLite; not currently transferring. |
+| DB record (no active state) | `Inactive (<n> strikes)` or `Inactive` | Historical record stored in SQLite; not currently transferring. |
 
 ---
 
