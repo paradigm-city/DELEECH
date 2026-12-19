@@ -1472,6 +1472,42 @@ class Plugin(BasePlugin):
         for account in self.rude_accounts.values():
             self._add_account_row(dialog.primary_container, account)
 
+        self._add_rudeness_scale(dialog.option_widgets["rude_show_from"].get_parent())
+
+    def _add_rudeness_scale(self, next_row):
+        """Explains the scores, above the settings that refer to them."""
+
+        from gi.repository import Gtk
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=True)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6, visible=True)
+
+        def add_label(container, text, *position, **properties):
+            label = Gtk.Label(label=text, xalign=0, yalign=0, visible=True, **properties)
+
+            if position:
+                container.attach(label, *position, 1, 1)
+            else:
+                self._pack_widget(container, label)
+
+        add_label(box, "Rud-o-meter scale, with examples:", wrap=True)
+        self._pack_widget(box, grid)
+
+        for row, (score, meaning, example) in enumerate(rudometer.SCALE):
+            add_label(grid, score, 0, row)
+            add_label(grid, f"{meaning}\n\u201c{example}\u201d", 1, row, wrap=True, hexpand=True)
+
+        add_label(box, "To see the score of any other text, enter /rudometer <text> in a chat.", wrap=True)
+
+        container = next_row.get_parent()
+
+        if hasattr(container, "insert_child_after"):
+            container.insert_child_after(box, next_row.get_prev_sibling())
+        else:
+            position = container.get_children().index(next_row)
+            container.add(box)
+            container.reorder_child(box, position)
+
     def _add_account_row(self, container, account):
 
         from gi.repository import Gtk

@@ -154,13 +154,17 @@ Default value:
 
 Some users answer a warning with insults. The rud-o-meter lets a web AI service rate these replies from 0 (friendly) to 10 (threats or hate), and reacts to the score. It is **off by default**, and starts in **trial mode**, which only shows what would have happened.
 
-| Score | Meaning | Default reaction |
-|---|---|---|
-| 0-3 | friendly, annoyed or curt | none |
-| 4-5 | rude, dismissive, mocking | extra strike |
-| 6 | hostile, open contempt | temporary ban, unless already banned |
-| 7-8 | personal insults | permanent ban |
-| 9-10 | threats, hate | permanent ban |
+| Score | Meaning | Example | Default reaction |
+|---|---|---|---|
+| 0-1 | friendly or neutral | "am I not sharing?" | none |
+| 2-3 | annoyed or curt, but not disrespectful | "please do not spam me" | none |
+| 4-5 | rude: dismissive or mocking, or swearing that isn't aimed at you | "blah blah blah" | extra strike |
+| 6 | hostile: open contempt, but no clear insult | "You really think you matter with your little file collection? How sad." | temporary ban, unless already banned |
+| 7 | insulting: personal insults, or swearing aimed at you | "fuck off" | permanent ban |
+| 8 | especially degrading or piled-up insults | "fuck off you worthless piece of shit, you fat ugly idiot" | permanent ban |
+| 9-10 | severe abuse: hate, threats, or wishing harm | "I hope you get cancer and die" | permanent ban |
+
+The scale is also explained in the plugin settings. Scores for the same text can differ slightly between AI models.
 
 Replies with a score of 4 or more are also shown in the monitor tab. Each limit can be changed; if a score reaches several limits, only the most severe reaction applies. A temporary ban lasts as long as the next ban for leeching would, and turns into a permanent one if the user gets a score of 7 or more. Extra strikes count like the strikes for warnings, so they can trigger the final share check and a ban. They are not added if automatic banning is disabled, or if the user shares enough by now or is already banned. Permanent bans can be lifted with **Unban Selected**.
 

@@ -58,6 +58,19 @@ CLAUDE_FALLBACK_MODELS = {
 
 MAX_TEXT_LENGTH = 1500
 
+# The scale as explained in the plugin settings: (score, meaning, example).
+# Keep it in line with the scale in SYSTEM_PROMPT, and with the README.
+SCALE = [
+    ("0-1", "Friendly or neutral", "am I not sharing?"),
+    ("2-3", "Annoyed or curt, but not disrespectful", "please do not spam me"),
+    ("4-5", "Rude: dismissive or mocking, or swearing that isn't aimed at you", "blah blah blah"),
+    ("6", "Hostile: open contempt, but no clear insult",
+     "You really think you matter with your little file collection? How sad."),
+    ("7", "Insulting: personal insults, or swearing aimed at you", "fuck off"),
+    ("8", "Especially degrading or piled-up insults", "fuck off you worthless piece of shit, you fat ugly idiot"),
+    ("9-10", "Severe abuse: hate, threats, or wishing harm", "I hope you get cancer and die")
+]
+
 SYSTEM_PROMPT = """You rate how rude a private chat message is, on a scale from 0 to 10.
 
 Background: on a file sharing network, an automated message asked a user to share more files. \
