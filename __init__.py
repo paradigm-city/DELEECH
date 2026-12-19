@@ -67,9 +67,10 @@ class Plugin(BasePlugin):
     }
 
     # Monitor: (label, ID)
-    MONITOR_VIEWS = [("All", "all"), ("Active", "active"), ("Banned", "banned"), ("Inactive", "inactive")]
+    MONITOR_VIEWS = [("All", "all"), ("Active", "active"), ("Warned", "warned"), ("Banned", "banned")]
     MONITOR_LAYOUT = 3
     REVERT_TIMEOUT = 5  # seconds
+    LOG_NAME_WIDTH = 18  # characters
     HIDDEN_COLUMNS = {"strikes_total", "rudeness"}
 
     STATE_DESCRIPTIONS = {
@@ -287,8 +288,7 @@ class Plugin(BasePlugin):
         self.popup_menu_users = None
         self.popup_menu_tools = None
         self.view_combobox = None
-        self.leecher_counter = None
-        self.banned_counter = None
+        self._counters = {}
         self.unban_button = None
         self._view = "all"
         self.filter_entry = None
@@ -298,6 +298,7 @@ class Plugin(BasePlugin):
 
         # Unanswered share requests by user
         self._share_requests = {}
+        self._seen_users = {}  # last time a user queued or started an upload in this session
         self._share_events = (
             ("peer-connection-error", self._on_peer_connection_lost),
             ("peer-connection-closed", self._on_peer_connection_lost),
@@ -718,7 +719,7 @@ class Plugin(BasePlugin):
                     self.probed_users[leecher] = "processed_leecher01"
                     rehydrated_count += 1
 
-            self.log_debug("Rehydrated %d active leecher state(s) from database.", rehydrated_count)
+            self.log_debug("Restored the status of %d leechers from the last 90 days.", rehydrated_count)
         except Exception as e:
             self.log_debug("Failed to rehydrate state machine from database: %s", e)
 
@@ -871,7 +872,7 @@ class Plugin(BasePlugin):
         if shared_size > 0:
             min_mb = self.settings.get("min_shared_mb", 0)
             if min_mb > 0 and (shared_size / (1024 * 1024)) < min_mb:
-                self.log_debug("%s: suspicious, total shared volume too small (%1.1f MB < %d MB)",
+                self.log_debug("%s:\tsuspicious, total shared volume too small (%1.1f MB < %d MB)",
                                (user, shared_size / (1024 * 1024), min_mb))
                 return True
 
@@ -879,7 +880,7 @@ class Plugin(BasePlugin):
             if min_avg_kb > 0 and files > 0:
                 avg_kb = (shared_size / files) / 1024
                 if avg_kb < min_avg_kb:
-                    self.log_debug("%s: suspicious, average file size too small (%1.1f KB < %d KB)",
+                    self.log_debug("%s:\tsuspicious, average file size too small (%1.1f KB < %d KB)",
                                    (user, avg_kb, min_avg_kb))
                     return True
 
@@ -888,19 +889,19 @@ class Plugin(BasePlugin):
         if source == "server":
             # Match against curated suspicious patterns (e.g., 1000/50, 2000/100, 500/25, 100/50)
             if (num_files, num_folders) in self.SUSPICIOUS_PATTERNS:
-                self.log_debug("%s: suspicious, numbers typical for bots (%d files in %d folders)",
+                self.log_debug("%s:\tsuspicious, numbers typical for bots (%d files in %d folders)",
                                (user, num_files, num_folders))
                 return True
 
             # More folders than files when folders > 5 indicates empty/dummy directories
             if folders > 5 and files < folders:
-                self.log_debug("%s: suspicious, more folders than files (%d files in %d folders)",
+                self.log_debug("%s:\tsuspicious, more folders than files (%d files in %d folders)",
                                (user, files, folders))
                 return True
 
             # Flat single-folder dump anomaly
             if ratio > 2000:
-                self.log_debug("%s: suspicious, more than 2000 files per folder", user)
+                self.log_debug("%s:\tsuspicious, more than 2000 files per folder", user)
                 return True
 
         return False
@@ -957,7 +958,7 @@ class Plugin(BasePlugin):
             return
 
         size_desc = f"{shared_size / (1024 * 1024):1.1f} MB" if shared_size > 0 else "size unknown"
-        self.log_debug("Checking user: %s (%s, %d files, %d folders, %s)",
+        self.log_debug("%s:\tchecking (%s, %d files, %d folders, %s)",
                        (user, source, num_files, num_folders, size_desc))
 
         meets_counts = (num_files >= self.settings["num_files"] and num_folders >= self.settings["num_folders"])
@@ -993,14 +994,14 @@ class Plugin(BasePlugin):
             else:
                 self.probed_users[user] = "okay"
                 self.unstrike_leecher(user)
-                self.log_debug("%s: buddy is sharing %s files in %s folders. Not complaining.",
+                self.log_debug("%s:\tbuddy is sharing %s files in %s folders. Not complaining.",
                                (user, num_files, num_folders))
             self.trigger_ui_refresh()
             return
         else:
             # user was not accepted or buddy - check if a ban is pending
             if self.probed_users[user] == "check_before_ban":
-                self.log_debug("%s: still not sharing enough (%s files in %s folders), ban at next upload",
+                self.log_debug("%s:\tstill not sharing enough (%s files in %s folders), ban at next upload",
                                (user, num_files, num_folders))
                 self.probed_users[user] = "pending_ban"
                 try:
@@ -1013,7 +1014,7 @@ class Plugin(BasePlugin):
 
         if not (self.probed_users[user].startswith("requesting") or self.probed_users[user] == "check_before_ban"):
             # We already dealt with the user this session
-            self.log_debug("%s: already known as leecher, no change (%s)",
+            self.log_debug("%s:\talready known as leecher, no change (%s)",
                            (user, self._describe_state(self.probed_users[user])))
             return
 
@@ -1024,13 +1025,13 @@ class Plugin(BasePlugin):
             strikes, last_state = row
             resumed_state = last_state if (last_state and last_state.startswith("processed_leecher")) else "processed_leecher01"
             self.probed_users[user] = resumed_state
-            self.log_debug("%s: known leecher from earlier, continuing with warnings%s",
+            self.log_debug("%s:\tknown leecher from earlier, continuing with warnings%s",
                            (user, self._describe_strikes(strikes)))
             self.trigger_ui_refresh()
             return
 
         if (num_files <= 0 or num_folders <= 0 or force_user_check) and self.probed_users[user] != "requesting_shares":
-            self.log_debug("%s: needs verification, requesting share list", user)
+            self.log_debug("%s:\tneeds verification, requesting share list", user)
             self.probed_users[user] = "requesting_shares"
             # Silence alone doesn't count against users, only together with too few files or numbers typical for bots
             is_plausible = (meets_counts and meets_size and (num_files, num_folders) not in self.SUSPICIOUS_PATTERNS)
@@ -1045,7 +1046,7 @@ class Plugin(BasePlugin):
         except Exception:
             pass
         self._set_reason(user, "leecher", "No files shared" if num_files <= 0 else "Shares too little")
-        self.log_debug("%s: not sharing enough (%s files in %s folders), treated as leecher, warning at next upload",
+        self.log_debug("%s:\tnot sharing enough (%s files in %s folders), treated as leecher, warning at next upload",
                        (user, num_files, num_folders))
         self.trigger_ui_refresh()
 
@@ -1053,7 +1054,7 @@ class Plugin(BasePlugin):
         self.probed_users[user] = "okay"
         self.unstrike_leecher(user)
         self._clear_reason(user, "leecher")
-        self.log_debug("%s: okay, sharing %s files in %s folders (%s).", (user, num_files, num_folders, source))
+        self.log_debug("%s:\tokay, sharing %s files in %s folders (%s).", (user, num_files, num_folders, source))
         try:
             self.csr.execute(
                 "INSERT OR REPLACE INTO verified_peers(user, num_files, num_folders, shared_size_mb, verified_at) "
@@ -1062,7 +1063,7 @@ class Plugin(BasePlugin):
             )
             self.conn.commit()
         except Exception as e:
-            self.log_debug("Failed to record verified peer %s: %s", (user, e))
+            self.log_debug("%s:\tfailed to record as verified peer: %s", (user, e))
 
     def _request_shares(self, user, server_counts=None):
         """Asks for the share list. Pass server counts that are good enough to accept if the user stays silent."""
@@ -1088,7 +1089,7 @@ class Plugin(BasePlugin):
 
         if request.progress_at is not None:
             if time.monotonic() - request.progress_at < self.SHARE_PROGRESS_SECONDS:
-                self.log_debug("%s: share list is still arriving, waiting", user)
+                self.log_debug("%s:\tshare list is still arriving, waiting", user)
                 self._schedule_share_request_check(user, request, self.SHARE_PROGRESS_SECONDS)
             else:
                 self._on_share_request_failed(user, "share list arrived only partly")
@@ -1110,13 +1111,13 @@ class Plugin(BasePlugin):
                 # Check again on the next queue attempt
                 del self.probed_users[user]
 
-        self.log_debug("%s: share request failed (%s), trying again later", (user, reason))
+        self.log_debug("%s:\tshare request failed (%s), trying again later", (user, reason))
         self.trigger_ui_refresh()
 
     def _on_share_request_ignored(self, user, request):
 
         state = self.probed_users.get(user)
-        self.log_debug("%s: no reply to share request within %d minutes", (user, self.SHARE_REPLY_MINUTES))
+        self.log_debug("%s:\tno reply to share request within %d minutes", (user, self.SHARE_REPLY_MINUTES))
 
         if state == "check_before_ban":
             # Banned when the next upload starts
@@ -1137,7 +1138,7 @@ class Plugin(BasePlugin):
             self._warn_leecher(user)
         else:
             self.probed_users[user] = "pending_leecher"
-            self.log_debug("%s: treated as leecher, warning at next upload", user)
+            self.log_debug("%s:\ttreated as leecher, warning at next upload", user)
 
         self.trigger_ui_refresh()
 
@@ -1183,11 +1184,13 @@ class Plugin(BasePlugin):
 
     def upload_queued_notification(self, user, virtual_path, real_path):
 
+        self._seen_users[user] = datetime.now()
+
         # Pattern ban: immediate ban, no warnings, no strike process
         matched_pattern = self._is_name_banned(user)
         if matched_pattern:
             if not self.core.network_filter.is_user_banned(user):
-                self.log_debug("%s: name matches banned pattern '%s', banning immediately.", (user, matched_pattern))
+                self.log_debug("%s:\tname matches banned pattern '%s', banning immediately.", (user, matched_pattern))
                 self._set_reason(user, "ban", "Name pattern")
                 self.core.network_filter.ban_user(user)
             return
@@ -1207,17 +1210,17 @@ class Plugin(BasePlugin):
                 cached = self.csr.fetchone()
                 if cached:
                     num_f, num_d, sz_mb, v_date = cached
-                    self.log_debug("%s: recognized as verified peer (%d files, %d dirs, %1.1f MB, cached on %s)",
+                    self.log_debug("%s:\trecognized as verified peer (%d files, %d dirs, %1.1f MB, cached on %s)",
                                    (user, num_f, num_d, sz_mb or 0.0, v_date))
                     self.probed_users[user] = "okay"
                     return
             except Exception as e:
-                self.log_debug("Failed to check verified_peers cache for %s: %s", (user, e))
+                self.log_debug("%s:\tfailed to look up verified peer: %s", (user, e))
 
         # reset strikes if no recent events
         self.csr.execute("UPDATE strikes set strikes=0, strikedate=null, last_state=null where date(strikedate) < date('now', '-90 days') and leecher=?", [user])
         if self.csr.rowcount > 0:
-            self.log_debug("%s: older strikes cleared", user)
+            self.log_debug("%s:\tolder strikes cleared", user)
         self.conn.commit()
 
         self.probed_users[user] = "requesting_stats"
@@ -1230,21 +1233,21 @@ class Plugin(BasePlugin):
 
     def user_status_notification(self, user, status, privileged):
         if self.core.network_filter.is_user_banned(user): # did we ban this user?
-            self.log_debug("%s: user was banned by us", user)
+            self.log_debug("%s:\tuser was banned by us", user)
             self.csr.execute("update strikes set is_banned=1 where leecher=?", [user])
             self.conn.commit()
             # Only bans set by the strike process have an end date. Manual bans don't, and never expire.
             self.csr.execute("SELECT leecher, strikes, ban_end_date FROM strikes where ban_end_date is not null and leecher=?", [user])
             rows = self.csr.fetchall()
             for leecher, strikes, ban_end_date in rows:
-                self.log_debug("ban end date recorded: %s", [ban_end_date])
+                self.log_debug("%s:\tban end date recorded: %s", (user, ban_end_date))
                 try:
                     end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S.%f')
                 except ValueError:
                     end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S')
-                self.log_debug("%s: user was banned after %d strikes, ban expires %s", (user, strikes, end_of_ban))
+                self.log_debug("%s:\tuser was banned after %d strikes, ban expires %s", (user, strikes, end_of_ban))
                 if end_of_ban < datetime.now() and self.settings["auto_unban_leechers"]: # has the ban expired?
-                    self.log_debug("%s: ban has expired, unban", user)
+                    self.log_debug("%s:\tban has expired, unban", user)
                     self.unstrike_leecher(leecher)
             self.trigger_ui_refresh()
         else:
@@ -1284,7 +1287,7 @@ class Plugin(BasePlugin):
 
     def strike_leecher(self, user):
         if self.probed_users[user].startswith("processed_leecher"):
-            self.log("%s: striking", user)
+            self.log("%s:\tstriking", user)
 
             self.csr.execute("insert or ignore into strikes(leecher, strikes, strikedate, laststrikedate, strikes_total) "
                              "values (?, ?, ?, ?, ?)",
@@ -1313,13 +1316,13 @@ class Plugin(BasePlugin):
 
         # only output this message if warning level was actually raised before
         if self.probed_users[user].startswith("processed_leecher"):
-            self.log_debug("%s: warning level set to %s", (user, num_strikes))
+            self.log_debug("%s:\twarning level set to %s", (user, num_strikes))
 
         if num_strikes >= self.settings["auto_ban_after"] or self.probed_users[user] == "leecher_exceeded_quota":
             if self.probed_users[user] == "pending_ban" or self.probed_users[user] == "leecher_exceeded_quota":
-                self.log("%s: banning leecher after %s warnings", (user, num_strikes))
+                self.log("%s:\tbanning leecher after %s warnings", (user, num_strikes))
                 ban_days = self.bans_2_days(unban_count + 1)
-                self.log_debug("%s: unban_count: %d, ban_days: %d", (user, unban_count, ban_days))
+                self.log_debug("%s:\tunban_count: %d, ban_days: %d", (user, unban_count, ban_days))
                 ban_end_date = datetime.now() + timedelta(days=ban_days)
                 self.csr.execute("update strikes set is_banned=1, ban_end_date=?, last_state=? where leecher=?",
                                  [ban_end_date, self.probed_users[user], user])
@@ -1346,7 +1349,7 @@ class Plugin(BasePlugin):
             self.conn.commit()
         except Exception:
             pass
-        self.log_debug("%s: final request shares before ban", user)
+        self.log_debug("%s:\tfinal request shares before ban", user)
         self._request_shares(user)
 
     def _ensure_strike_row(self, user):
@@ -1356,18 +1359,18 @@ class Plugin(BasePlugin):
     def unstrike_leecher(self, user, lift_manual_ban=False):
         self.csr.execute("update strikes set strikes=0, strikedate=null, mb_uploaded=0, last_state=null where leecher=? and strikes > 0", [user])
         if self.csr.rowcount > 0:
-            self.log_debug("%s: strikes reset", user)
+            self.log_debug("%s:\tstrikes reset", user)
         self.conn.commit()
 
         if self.core.network_filter.is_user_banned(user):
             if not lift_manual_ban:
                 self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND ban_end_date IS NOT NULL", [user])
                 if self.csr.fetchone() is None:
-                    self.log_debug("%s: ban was not set by the strike process, keeping it", user)
+                    self.log_debug("%s:\tban was not set by the strike process, keeping it", user)
                     self.trigger_ui_refresh()
                     return
 
-            self.log("%s: unban", user)
+            self.log("%s:\tunban", user)
             self.core.network_filter.unban_user(user)
             self._clear_reason(user, "ban")
             self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL, "
@@ -1387,7 +1390,7 @@ class Plugin(BasePlugin):
             self.strike_leecher(user)
 
         if not self.settings["message"]:
-            self.log_debug("%s: not msgd to leecher due to plugin settings.", user)
+            self.log_debug("%s:\tnot msgd to leecher due to plugin settings.", user)
             self.trigger_ui_refresh()
             return
 
@@ -1399,14 +1402,21 @@ class Plugin(BasePlugin):
             line = line.replace("%leecher%", user)
             self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
 
-        self.log_debug("%s: msgd leecher", user)
+        self.log_debug("%s:\tmsgd leecher", user)
+
+    def upload_finished_notification(self, user, virtual_path, real_path):
+        if self.probed_users.get(user, "okay") != "okay":
+            # May not be active anymore
+            self.trigger_ui_refresh()
 
     def upload_started_notification(self, user, virtual_path, real_path):
+
+        self._seen_users[user] = datetime.now()
 
         if user not in self.probed_users:
             return
 
-        self.log_debug("%s: upload started - status: %s", (user, self._describe_state(self.probed_users[user])))
+        self.log_debug("%s:\tupload started - status: %s", (user, self._describe_state(self.probed_users[user])))
 
         share_request = self._share_requests.get(user)
 
@@ -1419,7 +1429,7 @@ class Plugin(BasePlugin):
             self.csr.execute("SELECT strikes FROM strikes WHERE leecher=?", [user])
             num_strikes = int(self.csr.fetchone()[0] or 0)
             if num_strikes < self.settings["auto_ban_after"]:
-                self.log_debug("%s: only %d of %d warnings, resuming warnings instead of banning",
+                self.log_debug("%s:\tonly %d of %d warnings, resuming warnings instead of banning",
                                (user, num_strikes, self.settings["auto_ban_after"]))
                 self.probed_users[user] = "processed_leecher01"
 
@@ -1428,7 +1438,7 @@ class Plugin(BasePlugin):
         if (self.probed_users[user].startswith("processed_leecher")
                 or (self.probed_users[user] == "check_before_ban" and not is_final_request_ignored)):
             file_size = os.path.getsize(real_path) / (1024 * 1024)
-            self.log_debug("%s: downloading %1.1f MB.", (user, file_size))
+            self.log_debug("%s:\tdownloading %1.1f MB.", (user, file_size))
 
             # Without auto-ban, leechers are never struck, so their row may not exist yet
             self._ensure_strike_row(user)
@@ -1438,9 +1448,9 @@ class Plugin(BasePlugin):
             self.csr.execute("SELECT mb_uploaded FROM strikes where leecher=?", [user])
             rows = self.csr.fetchall()
             mb_uploaded = int(rows[0][0])
-            self.log_debug("%s: downloading %1.1f MB total so far.", (user, mb_uploaded))
+            self.log_debug("%s:\tdownloading %1.1f MB total so far.", (user, mb_uploaded))
             if mb_uploaded > self.settings["leecher_quota_mb"]:
-                self.log_debug("%s: quota was exceeded", user)
+                self.log_debug("%s:\tquota was exceeded", user)
                 self.probed_users[user] = "leecher_exceeded_quota"
                 self.strike_leecher(user)
 
@@ -1467,17 +1477,17 @@ class Plugin(BasePlugin):
 
             elif is_final_request_ignored:
                 # Don't let the user keep downloading by ignoring the request
-                self.log_debug("%s: no reply to final share request, banning", user)
+                self.log_debug("%s:\tno reply to final share request, banning", user)
                 self.probed_users[user] = "pending_ban"
                 self.strike_leecher(user)
 
             elif share_request is None or share_request.outcome == ShareRequest.FAILED:
                 # Never reached the user, or Nicotine+ was restarted since
-                self.log_debug("%s: repeating final share request", user)
+                self.log_debug("%s:\trepeating final share request", user)
                 self._request_shares(user)
 
             else:
-                self.log_debug("%s: waiting for reply to final share request", user)
+                self.log_debug("%s:\twaiting for reply to final share request", user)
 
         elif self.probed_users[user].startswith("pending_ban"):
             self.strike_leecher(user)
@@ -1526,12 +1536,12 @@ class Plugin(BasePlugin):
         self._rude_calls = [(when, name) for when, name in self._rude_calls if when > now - 24 * 3600]
 
         if now < self._rude_paused_until:
-            self.log_debug("%s: reply not rated, rud-o-meter is paused after an error", user)
+            self.log_debug("%s:\treply not rated, rud-o-meter is paused after an error", user)
             return
 
         if (len(self._rude_calls) >= self.RUDE_MAX_DAILY
                 or sum(name == user for _when, name in self._rude_calls) >= self.RUDE_MAX_DAILY_PER_USER):
-            self.log_debug("%s: reply not rated, daily rud-o-meter limit reached", user)
+            self.log_debug("%s:\treply not rated, daily rud-o-meter limit reached", user)
             return
 
         self._rude_calls.append((now, user))
@@ -1584,7 +1594,10 @@ class Plugin(BasePlugin):
         if user is not None:
             self._rude_paused_until = max(self._rude_paused_until, time.monotonic() + pause)
 
-        self.log("Rud-o-meter: could not rate %s: %s", ("the test" if user is None else f"reply of {user}", message))
+        if user is None:
+            self.log("Rud-o-meter: could not rate the test: %s", message)
+        else:
+            self.log("%s:\trud-o-meter could not rate the reply: %s", (user, message))
 
     def _on_rated(self, user, score, reason):
 
@@ -1598,7 +1611,7 @@ class Plugin(BasePlugin):
 
         if score < min(self.settings[key] for key in
                        ("rude_show_from", "rude_strike_from", "rude_temp_ban_from", "rude_ban_from")):
-            self.log_debug("%s: rud-o-meter %s/10 (%s)", (user, score, reason))
+            self.log_debug("%s:\trud-o-meter %s/10 (%s)", (user, score, reason))
             return
 
         is_trial = self.settings["rude_trial_mode"]
@@ -1617,7 +1630,7 @@ class Plugin(BasePlugin):
         self.csr.execute("INSERT INTO rudeness(user, rated_at, score, reason, reaction) "
                          "VALUES (?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ?, ?, ?)", [user, score, reason, reaction])
         self.conn.commit()
-        self.log("%s: rud-o-meter %s/10 (%s) - %s", (user, score, reason, reaction))
+        self.log("%s:\trud-o-meter %s/10 (%s) - %s", (user, score, reason, reaction))
         self.trigger_ui_refresh()
 
     def _ban_for_rudeness(self, user, is_trial):
@@ -1999,8 +2012,11 @@ class Plugin(BasePlugin):
         self._pack_widget(toolbar_content, toolbar_start_content, expand=True, fill=True)
 
         # Same look as the counters of the Downloads and Uploads tabs
-        self.leecher_counter = self._add_counter(toolbar_start_content, "Leechers", "active")
-        self.banned_counter = self._add_counter(toolbar_start_content, "Banned", "banned", margin_end=18)
+        self._counters = {
+            "active": self._add_counter(toolbar_start_content, "Active", "active"),
+            "warned": self._add_counter(toolbar_start_content, "Warned", "warned"),
+            "banned": self._add_counter(toolbar_start_content, "Banned", "banned", margin_end=18)
+        }
 
         toolbar_end_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         toolbar_end_content.set_valign(Gtk.Align.CENTER)
@@ -2046,6 +2062,9 @@ class Plugin(BasePlugin):
         self._pack_widget(page_container, filter_box)
 
         from pynicotine.gtkgui.widgets.combobox import ComboBox
+
+        # Users who share enough aren't listed, even if they are downloading
+        self._pack_widget(filter_box, Gtk.Label(label="Leechers:", margin_start=6, visible=True))
 
         self.view_combobox = ComboBox(
             container=filter_box, items=self.MONITOR_VIEWS, item_selected_callback=self._on_view_selected)
@@ -2250,7 +2269,31 @@ class Plugin(BasePlugin):
         except Exception:
             pass
 
+        self._set_log_tab_stops(window)
         self.log("DELEECH UI tab attached to main window.")
+
+    def _set_log_tab_stops(self, window):
+        """Aligns the text after the user names in the log pane. Nicotine+ itself doesn't log tabs."""
+
+        try:
+            from gi.repository import Pango
+
+            widget = window.log_view.widget
+
+            timestamp = time.strftime(config.sections["logging"]["log_timestamp"])
+            layout = widget.create_pango_layout(f"{timestamp} DELEECH: " + "n" * self.LOG_NAME_WIDTH)
+            position = layout.get_pixel_size()[0]
+            step = position // 8
+
+            # Longer names continue at one of the next stops
+            tabs = Pango.TabArray.new(4, True)
+            for index in range(4):
+                tabs.set_tab(index, Pango.TabAlign.LEFT, position + index * step)
+
+            widget.set_tabs(tabs)
+
+        except Exception as error:
+            self.log_debug("Failed to set tab stops in the log: %s", error)
 
     def _add_counter(self, container, title, view, margin_end=6):
         """Adds a title with a number next to it. Clicking on the number shows the users it stands for."""
@@ -2380,8 +2423,7 @@ class Plugin(BasePlugin):
                 self.popup_menu_users = None
                 self.popup_menu_tools = None
                 self.view_combobox = None
-                self.leecher_counter = None
-                self.banned_counter = None
+                self._counters = {}
                 self.unban_button = None
                 self.filter_entry = None
                 self.window = None
@@ -2490,11 +2532,20 @@ class Plugin(BasePlugin):
 
         return f"Banned until {ban_end:%Y-%m-%d %H:%M}"
 
+    def _get_downloading_users(self):
+        """Returns the users who are downloading or waiting in the upload queue right now."""
+
+        from pynicotine.slskmessages import UserStatus
+
+        statuses = self.core.users.statuses
+        return {user for user in self.core.uploads.get_downloading_users() if statuses.get(user) != UserStatus.OFFLINE}
+
     def _get_monitor_records(self):
         """Returns everything the monitor shows, by user."""
 
         is_banned = self.core.network_filter.is_user_banned
         quota_mb = self.settings.get("leecher_quota_mb", 200)
+        downloading_users = self._get_downloading_users()
         records = {}
 
         self.csr.execute("SELECT user, kind, reason, created_at FROM reasons")
@@ -2504,8 +2555,23 @@ class Plugin(BasePlugin):
         self.csr.execute("SELECT user, score, reaction FROM rudeness ORDER BY score, id")
         rudeness = {user: (score, reaction) for user, score, reaction in self.csr.fetchall()}
 
-        def add(user, status, group, reason="", strikes=0, strikes_total=0, megabytes=0.0, unbans=0, date=None):
+        def add(user, status, is_user_banned=False, has_valid_strikes=False, reason="", strikes=0, strikes_total=0, megabytes=0.0, unbans=0, date=None):
             score, reaction = rudeness.get(user, (0, ""))
+            date = max(filter(None, (date, self._seen_users.get(user))), default=None)
+
+            share_request = self._share_requests.get(user)
+            is_checking = share_request is not None and not share_request.outcome
+
+            if is_user_banned:
+                group = "banned"
+            elif self.probed_users.get(user, "okay") != "okay" and (user in downloading_users or is_checking):
+                group = "active"
+            elif has_valid_strikes:
+                group = "warned"
+            else:
+                # Only in the list of all users
+                group = ""
+
             records[user] = {
                 "user": user, "status": status, "group": group, "reason": reason or "-",
                 "strikes": strikes or 0, "strikes_total": strikes_total or 0, "megabytes": float(megabytes or 0),
@@ -2522,10 +2588,14 @@ class Plugin(BasePlugin):
             state = self.probed_users.get(user)
             # Strikes from before reasons were stored were always given for sharing too little
             reason = reasons.get((user, "leecher"), ("Shares too little" if strikes else "",))[0]
+            date = self._parse_time(date)
+            is_user_banned = is_banned(user)
+            # Expired strikes are cleared in upload_queued_notification
+            is_expired = not state and (date is None or date < datetime.now() - timedelta(days=90))
 
-            if is_banned(user):
+            if is_user_banned:
                 ban_end = self._parse_time(ban_end_date, is_utc=False)
-                status, group = self._describe_ban(ban_end), "banned"
+                status = self._describe_ban(ban_end)
 
                 if (user, "ban") in reasons:
                     reason = reasons[user, "ban"][0]
@@ -2535,18 +2605,20 @@ class Plugin(BasePlugin):
                     reason = "Name pattern" if self._is_name_banned(user) else "By hand"
 
             elif state == "okay":
-                status, group, reason = self._describe_state(state), "inactive", ""
+                status, reason = self._describe_state(state), ""
             elif state:
-                status, group = self._describe_state(state, strikes), "active"
+                status = self._describe_state(state, strikes)
             else:
-                status, group = "Inactive" + self._describe_strikes(strikes), "inactive"
+                status = ("No strikes" if not strikes else "Strikes expired" if is_expired
+                          else self._describe_state("processed_leecher", strikes))
 
-            add(user, status, group, reason, strikes, strikes_total, megabytes, unbans, self._parse_time(date))
+            add(user, status, is_user_banned, bool(strikes and not is_expired), reason,
+                strikes, strikes_total, megabytes, unbans, date)
 
         # Users being checked in this session
         for user, state in self.probed_users.items():
             if user not in records and state != "okay" and not is_banned(user):
-                add(user, self._describe_state(state), "active", reasons.get((user, "leecher"), ("",))[0])
+                add(user, self._describe_state(state), reason=reasons.get((user, "leecher"), ("",))[0])
 
         # Users banned because of their name never get a strike. Leave out other bans, they aren't related to DELEECH.
         for user in config.sections["server"]["banlist"]:
@@ -2555,9 +2627,9 @@ class Plugin(BasePlugin):
 
             if (user, "ban") in reasons:
                 reason, date = reasons[user, "ban"]
-                add(user, self._describe_ban(None), "banned", reason, date=self._parse_time(date))
+                add(user, self._describe_ban(None), True, reason=reason, date=self._parse_time(date))
             elif self._is_name_banned(user):
-                add(user, self._describe_ban(None), "banned", "Name pattern")
+                add(user, self._describe_ban(None), True, reason="Name pattern")
 
         return records
 
@@ -2578,16 +2650,15 @@ class Plugin(BasePlugin):
 
         try:
             records = self._get_monitor_records()
-            num_active = sum(data["group"] == "active" for data in records.values())
-            num_banned = sum(data["group"] == "banned" for data in records.values())
+            tooltips = {
+                "active": "Leechers and users being checked who are downloading or queued right now",
+                "warned": "Users with strikes who aren't downloading at the moment",
+                "banned": "Users banned by DELEECH, and leechers banned by hand"
+            }
 
-            self.leecher_counter.set_text(f"{num_active:,}")
-            self.leecher_counter.get_parent().set_tooltip_text(
-                f"Active leechers, out of {len(records):,} users in the list. "
-                f"Leechers downloaded {sum(data['megabytes'] for data in records.values()) / 1024:,.1f} GB in total."
-            )
-            self.banned_counter.set_text(f"{num_banned:,}")
-            self.banned_counter.get_parent().set_tooltip_text("Users banned by DELEECH, and leechers banned by hand")
+            for view, counter in self._counters.items():
+                counter.set_text(f"{sum(data['group'] == view for data in records.values()):,}")
+                counter.get_parent().set_tooltip_text(tooltips[view])
 
             # 1. Capture currently selected user(s)
             selected_users = []
@@ -2778,7 +2849,7 @@ class Plugin(BasePlugin):
             self.conn.commit()
             if user in self.probed_users:
                 self.probed_users[user] = "okay"
-            self.log("%s: strikes reset via UI", user)
+            self.log("%s:\tstrikes reset via UI", user)
 
         self.refresh_ui()
 

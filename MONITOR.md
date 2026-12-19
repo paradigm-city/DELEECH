@@ -13,9 +13,9 @@ By providing transparent inspection and real-time feedback, the monitor eliminat
 
 ```
 +-----------------------------------------------------------------------------------------------------------+
-|                         Leechers (42)  Banned (3)                [Browse] [Unban] [Reset] [Tools] [Config] |
+|                      Active (4)  Warned (42)  Banned (3)                [Browse] [Unban] [Reset] [Tools] [Config] |
 +-----------------------------------------------------------------------------------------------------------+
-| [All v] [Filter users, status and reason...]                                                              |
+| Leechers: [All v] [Filter users, status and reason...]                                                    |
 +------------+-------------------------------+------------------+---------+--------------------+--------+------------------+
 | User       | Status                        | Reason           | Strikes | Downloaded / Quota | Unbans | Last Activity    |
 +------------+-------------------------------+------------------+---------+--------------------+--------+------------------+
@@ -61,7 +61,7 @@ flowchart TD
         UIPage["Root Gtk.Box ('deleech')"]
         Toolbar["Dynamic Toolbar & Action Buttons"]
         FilterEntry["View Selector & Filter Entry"]
-        StatsLabel["Counters (Leechers, Banned)"]
+        StatsLabel["Counters (Active, Warned, Banned)"]
         DeleechTree["Nicotine+ TreeView (Gtk.ScrolledWindow)"]
     end
 
@@ -161,8 +161,8 @@ graph TD
     subgraph ToolbarHierarchy["Toolbar Content"]
         StartContent["toolbar_start_content: Gtk.Box (Align: Start)"]
         EndContent["toolbar_end_content: Gtk.Box (Align: End)"]
-        Counters["self.leecher_counter, self.banned_counter"]
-        View["self.view_combobox: ComboBox (All, Active, Banned, Inactive)"]
+        Counters["self._counters: active, warned, banned"]
+        View["self.view_combobox: ComboBox (All, Active, Warned, Banned)"]
         Filter["self.filter_entry: Gtk.Entry"]
         Buttons["Icon buttons: Browse Shares, Unban Selected, Reset Strikes, Configure"]
         Tools["Tools menu: Refresh, Suggest Name Patterns, Restore Latest Backup"]
@@ -269,7 +269,7 @@ flowchart LR
 | `strikes_total`| **Total Strikes** | Number | 95 px | `strikes_total_data` (UINT) | Cumulative lifetime strike count. |
 | `uploaded` | **Downloaded / Quota**| Text | 140 px | `uploaded_data` (UINT64) | Bandwidth transferred vs configured leecher limit (in MB). |
 | `unbans` | **Unbans** | Number | 75 px | `unbans_data` (UINT) | Number of times the peer has been unbanned. A high number indicates a notorious leecher. |
-| `last_activity`| **Last Activity**| Text | 160 px | `last_activity_data` (UINT64) | Local time of the most recent strike (default sort: Descending). |
+| `last_activity`| **Last Activity**| Text | 160 px | `last_activity_data` (UINT64) | Local time of the most recent strike, or of the last queued or started upload in this session (default sort: Descending). |
 | `rudeness` | **Rud-o-meter** | Text | 150 px | `rudeness_data` (UINT) | Highest rudeness score of the last 90 days and the reaction to it (or `-`). |
 
 *Total Strikes* and *Rud-o-meter* are hidden by default. Right-click a column header to show them.
@@ -295,7 +295,7 @@ flowchart TD
     subgraph RefreshPipeline["refresh_ui() Execution"]
         ReadDB["1. Query SQLite: strikes, reasons, rudeness (_get_monitor_records)"]
         MergeMemory["2. Merge active sessions (self.probed_users) and users banned by name pattern"]
-        ComputeStats["3. Count active leechers and banned users"]
+        ComputeStats["3. Count active, warned and banned users"]
         UpdateStatsLabel["4. Update the counters"]
 
         CaptureSelection["5. Capture active selection: selected_users = [row.user ...]"]
@@ -356,9 +356,10 @@ stateDiagram-v2
     }
 
     state PersistentDB {
-        BANNED --> Inactive: Ban Expires / Unbanned
-        Warned --> Inactive: Strikes Stale (> 90 days)
-        Inactive --> ActiveSession: Peer Queues Upload
+        BANNED --> NoStrikes: Ban Expires / Unbanned
+        Warned --> StrikesExpired: Strikes Stale (> 90 days)
+        NoStrikes --> ActiveSession: Peer Queues Upload
+        StrikesExpired --> ActiveSession: Peer Queues Upload
     }
 ```
 
@@ -373,7 +374,7 @@ stateDiagram-v2
 | `requesting_shares` | `Checking share list` | Inspecting peer's shared directories directly. |
 | `requesting_stats` | `Checking` | Fetching initial stats from Soulseek server. |
 | `okay` | `Okay` | Peer satisfies sharing requirements. |
-| DB record (no active state) | `Inactive (<n> strikes)` or `Inactive` | Historical record stored in SQLite; not currently transferring. |
+| DB record (no state) | `No strikes` or `Strikes expired` | Strikes expire after 90 days and are cleared when the user queues a file again. |
 
 ---
 
@@ -423,7 +424,11 @@ flowchart TD
   - Live, debounced text search.
   - Matches case-insensitively against **User**, **Status** and **Reason** (e.g., typing `pattern` displays all users banned by name pattern).
 - **View Selector**:
-  - Shows all, active, banned or inactive users. Always starts with *All*. The counters switch the view as well.
+  - Always starts with *All*.
+  - *Active*: monitored users (not `okay`) who are downloading or queued right now, or whose share list was requested.
+  - *Warned*: users with strikes that haven't expired, who aren't active.
+  - *Banned*: banned users. Users without strikes or with expired strikes are only shown in *All*.
+  The counters switch the view as well.
 - **Refresh** (Tools menu):
   - Manually re-reads `deleech.db` and merges active session states.
 - **Browse Shares**:
