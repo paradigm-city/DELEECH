@@ -82,6 +82,19 @@ The plugin checks against curated known scraper/bot fake share profiles:
 - More folders than files when `num_folders > 5` (empty folder dummy generation)
 - More than `2000 files per folder` (unusually flat single-folder dump)
 
+#### Users who don't send their share list
+
+There are innocent reasons for a missing answer, so silence alone doesn't count against anyone:
+
+| Situation | Reaction |
+|---|---|
+| Connection failed or broke off, or one of you went offline | none, the check is repeated the next time they queue a file |
+| List is still arriving after 5 minutes | keep waiting |
+| No answer within 5 minutes, and the server reports too few files or one of the number combinations above | treated as a leecher, with the normal warnings |
+| No answer within 5 minutes, and the server only reports an unusual ratio of files to folders | accepted, and checked again after `verified_cache_days` |
+
+If a user sends their list later and shares enough, they are cleared again.
+
 ### Warnings and repeat cycle
 
 When a user is identified as a leecher, DELEECH can send a private message. That message supports placeholders such as:
@@ -110,7 +123,8 @@ Before the final ban in the normal warning path, DELEECH performs one more share
 
 - If the user now shares enough, their strikes are cleared and they are not banned.
 - If the shares are still insufficient, the ban takes effect when their next upload starts.
-- If the user has not answered the request by the time their next upload starts, they are banned as well. If a late answer shows sufficient shares, the ban is lifted again.
+- If the user doesn't answer the request within 5 minutes, they are banned as well when their next upload starts. If a late answer shows sufficient shares, the ban is lifted again.
+- If the request couldn't be delivered or the answer broke off, or Nicotine+ was restarted in the meantime, the request is repeated when their next upload starts. Their downloads still count towards `leecher_quota_mb`.
 
 If `auto_ban_after` is raised while a user is waiting to be banned, they go back to receiving warnings until the new limit is reached.
 

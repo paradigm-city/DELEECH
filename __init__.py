@@ -21,7 +21,23 @@ import time
 import deleech_patterns as name_patterns
 import deleech_rudometer as rudometer
 
+class ShareRequest:
+    """A request for the share list of a user that hasn't been answered yet."""
+
+    FAILED = "failed"       # The user had no chance to answer
+    IGNORED = "ignored"     # The user received the request, but didn't answer in time
+
+    def __init__(self, server_counts=None):
+        self.server_counts = server_counts
+        self.has_upload_started = False
+        self.progress_at = None
+        self.outcome = None
+
+
 class Plugin(BasePlugin):
+
+    SHARE_REPLY_MINUTES = 5         # time for users to send their share list
+    SHARE_PROGRESS_SECONDS = 60     # keep waiting if a part of the list has arrived this recently
 
     # Rud-o-meter limits
     RUDE_COLLECT_SECONDS = 10       # wait for further lines, and rate them together
@@ -258,6 +274,14 @@ class Plugin(BasePlugin):
         self.window = None
         self._refresh_timeout_id = None
 
+        # Unanswered share requests by user
+        self._share_requests = {}
+        self._share_events = (
+            ("peer-connection-error", self._on_peer_connection_lost),
+            ("peer-connection-closed", self._on_peer_connection_lost),
+            ("shared-file-list-progress", self._on_share_list_progress)
+        )
+
         # Rud-o-meter state
         self._is_unloaded = False
         self._warned_users = set()
@@ -320,6 +344,7 @@ class Plugin(BasePlugin):
     def disable(self):
         self._is_unloaded = True
         try:
+            self._disconnect_share_events()
             for account in self.rude_accounts.values():
                 account.cancel_sign_in()
             self._stop_periodic_refresh()
@@ -694,6 +719,7 @@ class Plugin(BasePlugin):
             self._init_ui()
 
         self._start_periodic_refresh()
+        self._connect_share_events()
         self._log_name_patterns()
 
         from pynicotine.events import events
@@ -865,6 +891,9 @@ class Plugin(BasePlugin):
         return self._fibonacci(int(bans))
 
     def check_user(self, user, num_files, num_folders, shared_size=0, source="server"):
+        if source == "peer":
+            self._share_requests.pop(user, None)
+
         if user not in self.probed_users:
             # We are not watching this user
             return
@@ -927,22 +956,11 @@ class Plugin(BasePlugin):
             force_user_check = False
 
         if is_user_accepted or user in self.core.buddies.users:
-            self.probed_users[user] = "okay"
-            self.unstrike_leecher(user)
-
             if is_user_accepted:
-                self.log_debug("%s: okay, sharing %s files in %s folders (%s).",
-                               (user, num_files, num_folders, source))
-                try:
-                    self.csr.execute(
-                        "INSERT OR REPLACE INTO verified_peers(user, num_files, num_folders, shared_size_mb, verified_at) "
-                        "VALUES (?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))",
-                        [user, num_files, num_folders, shared_size / (1024 * 1024)]
-                    )
-                    self.conn.commit()
-                except Exception as e:
-                    self.log_debug("Failed to record verified peer %s: %s", (user, e))
+                self._accept_user(user, num_files, num_folders, shared_size, source)
             else:
+                self.probed_users[user] = "okay"
+                self.unstrike_leecher(user)
                 self.log_debug("%s: buddy is sharing %s files in %s folders. Not complaining.",
                                (user, num_files, num_folders))
             self.trigger_ui_refresh()
@@ -980,7 +998,9 @@ class Plugin(BasePlugin):
         if (num_files <= 0 or num_folders <= 0 or force_user_check) and self.probed_users[user] != "requesting_shares":
             self.log_debug("%s: verifying actual shares directly from peer…", user)
             self.probed_users[user] = "requesting_shares"
-            self.core.userbrowse.request_user_shares(user)
+            # Silence alone doesn't count against users, only together with too few files or numbers typical for bots
+            is_plausible = (meets_counts and meets_size and (num_files, num_folders) not in self.SUSPICIOUS_PATTERNS)
+            self._request_shares(user, (num_files, num_folders, shared_size) if is_plausible else None)
             self.trigger_ui_refresh()
             return
 
@@ -999,6 +1019,133 @@ class Plugin(BasePlugin):
             pass
         self.log_debug(log_message, (user, num_files, num_folders, notification_type))
         self.trigger_ui_refresh()
+
+    def _accept_user(self, user, num_files, num_folders, shared_size, source):
+        self.probed_users[user] = "okay"
+        self.unstrike_leecher(user)
+        self.log_debug("%s: okay, sharing %s files in %s folders (%s).", (user, num_files, num_folders, source))
+        try:
+            self.csr.execute(
+                "INSERT OR REPLACE INTO verified_peers(user, num_files, num_folders, shared_size_mb, verified_at) "
+                "VALUES (?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))",
+                [user, num_files, num_folders, shared_size / (1024 * 1024)]
+            )
+            self.conn.commit()
+        except Exception as e:
+            self.log_debug("Failed to record verified peer %s: %s", (user, e))
+
+    def _request_shares(self, user, server_counts=None):
+        """Asks for the share list. Pass server counts that are good enough to accept if the user stays silent."""
+
+        request = self._share_requests[user] = ShareRequest(server_counts)
+        self.core.userbrowse.request_user_shares(user)
+        self._schedule_share_request_check(user, request, self.SHARE_REPLY_MINUTES * 60)
+
+    def _schedule_share_request_check(self, user, request, delay):
+        from pynicotine.events import events
+        events.schedule(delay=delay, callback=self._check_share_request, callback_args=(user, request))
+
+    def _check_share_request(self, user, request):
+        """Called when the time to answer is over."""
+
+        if self._is_unloaded or self._share_requests.get(user) is not request or request.outcome:
+            # Answered, failed or replaced in the meantime
+            return
+
+        if not self.core.users.login_status or self.core.users.statuses.get(user) == 0:
+            self._on_share_request_failed(user, "offline")
+            return
+
+        if request.progress_at is not None:
+            if time.monotonic() - request.progress_at < self.SHARE_PROGRESS_SECONDS:
+                self.log_debug("%s: share list is still arriving, waiting", user)
+                self._schedule_share_request_check(user, request, self.SHARE_PROGRESS_SECONDS)
+            else:
+                self._on_share_request_failed(user, "share list arrived only partly")
+            return
+
+        self._on_share_request_ignored(user, request)
+
+    def _on_share_request_failed(self, user, reason):
+        """The user had no chance to answer, so this doesn't count against them."""
+
+        state = self.probed_users.get(user)
+
+        if state == "check_before_ban":
+            self._share_requests[user].outcome = ShareRequest.FAILED
+        else:
+            del self._share_requests[user]
+
+            if state == "requesting_shares":
+                # Check again on the next queue attempt
+                del self.probed_users[user]
+
+        self.log_debug("%s: share request failed (%s), trying again later", (user, reason))
+        self.trigger_ui_refresh()
+
+    def _on_share_request_ignored(self, user, request):
+
+        state = self.probed_users.get(user)
+        self.log_debug("%s: no reply to share request within %d minutes", (user, self.SHARE_REPLY_MINUTES))
+
+        if state == "check_before_ban":
+            # Banned when the next upload starts
+            request.outcome = ShareRequest.IGNORED
+            return
+
+        del self._share_requests[user]
+
+        if state != "requesting_shares":
+            return
+
+        if request.server_counts:
+            self._accept_user(user, *request.server_counts, source="server, unverified")
+        elif request.has_upload_started:
+            self._warn_leecher(user)
+        else:
+            self.probed_users[user] = "pending_leecher"
+
+        self.trigger_ui_refresh()
+
+    def _on_peer_connection_lost(self, username, msgs=None, **_unused):
+        """The connection couldn't be made, or was closed. The messages are those that weren't delivered."""
+
+        request = self._share_requests.get(username)
+
+        if request is None or request.outcome:
+            return
+
+        from pynicotine.slskmessages import SharedFileListRequest
+
+        if any(isinstance(msg, SharedFileListRequest) for msg in msgs or ()):
+            self._on_share_request_failed(username, "no connection")
+        elif request.progress_at is not None:
+            self._on_share_request_failed(username, "connection lost")
+
+        # Otherwise, the request was delivered. Idle connections are closed after a minute, so this means nothing.
+
+    def _on_share_list_progress(self, username, *_args, **_unused):
+
+        if username in self._share_requests:
+            self._share_requests[username].progress_at = time.monotonic()
+
+    def _connect_share_events(self):
+
+        from pynicotine.events import events
+
+        for event_name, callback in self._share_events:
+            events.connect(event_name, callback)
+
+    def _disconnect_share_events(self):
+
+        from pynicotine.events import events
+
+        for event_name, callback in self._share_events:
+            try:
+                events.disconnect(event_name, callback)
+            except (KeyError, ValueError):
+                # Not connected, since the plugin failed to load
+                pass
 
     def upload_queued_notification(self, user, virtual_path, real_path):
 
@@ -1161,7 +1308,7 @@ class Plugin(BasePlugin):
         except Exception:
             pass
         self.log_debug("%s: final request shares before ban", user)
-        self.core.userbrowse.request_user_shares(user)
+        self._request_shares(user)
 
     def _ensure_strike_row(self, user):
         self.csr.execute("insert or ignore into strikes(leecher, strikes, strikes_total, mb_uploaded) "
@@ -1193,12 +1340,38 @@ class Plugin(BasePlugin):
 
         self.trigger_ui_refresh()
 
+    def _warn_leecher(self, user):
+        self.probed_users[user] = "processed_leecher01"
+
+        if self.settings["auto_ban_leechers"]:
+            self.strike_leecher(user)
+
+        if not self.settings["message"]:
+            self.log_debug("%s: not msgd to leecher due to plugin settings.", user)
+            self.trigger_ui_refresh()
+            return
+
+        self._warned_users.add(user)
+
+        for line in self.settings["message"].splitlines():
+            for placeholder, option_key in self.PLACEHOLDERS.items():
+                line = line.replace(placeholder, str(self.settings[option_key]))
+            line = line.replace("%leecher%", user)
+            self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
+
+        self.log_debug("%s: msgd leecher", user)
+
     def upload_started_notification(self, user, virtual_path, real_path):
 
         if user not in self.probed_users:
             return
 
         self.log_debug("%s: upload started - status %s", (user, self.probed_users[user]))
+
+        share_request = self._share_requests.get(user)
+
+        if share_request is not None:
+            share_request.has_upload_started = True
 
         if self.probed_users[user] in ("check_before_ban", "pending_ban"):
             # The warning limit may have been raised since the ban was prepared
@@ -1210,7 +1383,10 @@ class Plugin(BasePlugin):
                                (user, num_strikes, self.settings["auto_ban_after"]))
                 self.probed_users[user] = "processed_leecher01"
 
-        if self.probed_users[user].startswith("processed_leecher"):
+        is_final_request_ignored = share_request is not None and share_request.outcome == ShareRequest.IGNORED
+
+        if (self.probed_users[user].startswith("processed_leecher")
+                or (self.probed_users[user] == "check_before_ban" and not is_final_request_ignored)):
             file_size = os.path.getsize(real_path) / (1024 * 1024)
             self.log_debug("%s: downloading %1.1f MB.", (user, file_size))
 
@@ -1230,25 +1406,7 @@ class Plugin(BasePlugin):
 
         if self.probed_users[user] == "pending_leecher":
 
-            self.probed_users[user] = "processed_leecher01"
-
-            if self.settings["auto_ban_leechers"]:
-                self.strike_leecher(user)
-
-            if not self.settings["message"]:
-                self.log_debug("%s: not msgd to leecher due to plugin settings.", user)
-                self.trigger_ui_refresh()
-                return
-
-            self._warned_users.add(user)
-
-            for line in self.settings["message"].splitlines():
-                for placeholder, option_key in self.PLACEHOLDERS.items():
-                    line = line.replace(placeholder, str(self.settings[option_key]))
-                line = line.replace("%leecher%", user)
-                self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
-
-            self.log_debug("%s: msgd leecher", user)
+            self._warn_leecher(user)
 
         elif self.probed_users[user].startswith("processed_leecher"):
             self.log_debug("%s: %s", (user, self.probed_users[user]))
@@ -1265,11 +1423,22 @@ class Plugin(BasePlugin):
                 pass
 
         elif self.probed_users[user] == "check_before_ban":
-            # Final share request is still unanswered. Don't let the user keep downloading by ignoring it.
-            if self.settings["auto_ban_leechers"]:
+            if not self.settings["auto_ban_leechers"]:
+                pass
+
+            elif is_final_request_ignored:
+                # Don't let the user keep downloading by ignoring the request
                 self.log_debug("%s: no reply to final share request, banning", user)
                 self.probed_users[user] = "pending_ban"
                 self.strike_leecher(user)
+
+            elif share_request is None or share_request.outcome == ShareRequest.FAILED:
+                # Never reached the user, or Nicotine+ was restarted since
+                self.log_debug("%s: repeating final share request", user)
+                self._request_shares(user)
+
+            else:
+                self.log_debug("%s: waiting for reply to final share request", user)
 
         elif self.probed_users[user].startswith("pending_ban"):
             self.strike_leecher(user)
