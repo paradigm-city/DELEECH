@@ -859,7 +859,10 @@ class Plugin(BasePlugin):
             self.log_debug("%s: user was banned by us", user)
             self.csr.execute("update strikes set is_banned=1 where leecher=?", [user])
             self.conn.commit()
-            self.csr.execute("SELECT leecher, strikes, strikedate, ban_end_date FROM strikes where strikedate is not null and leecher=?", [user])
+            # Quota bans can have an end date without a strikedate. Bans with neither have no known
+            # expiry (e.g. manual bans of users without active strikes), and are left alone.
+            self.csr.execute("SELECT leecher, strikes, strikedate, ban_end_date FROM strikes "
+                             "where (strikedate is not null or ban_end_date is not null) and leecher=?", [user])
             rows = self.csr.fetchall()
             for leecher, strikes, strikedate, ban_end_date in rows:
                 self.log_debug("ban end date recorded: %s", [ban_end_date])
@@ -992,6 +995,16 @@ class Plugin(BasePlugin):
             return
 
         self.log_debug("%s: upload started - status %s", (user, self.probed_users[user]))
+
+        if self.probed_users[user] in ("check_before_ban", "pending_ban"):
+            # The warning limit may have been raised since the ban was prepared
+            self._ensure_strike_row(user)
+            self.csr.execute("SELECT strikes FROM strikes WHERE leecher=?", [user])
+            num_strikes = int(self.csr.fetchone()[0] or 0)
+            if num_strikes < self.settings["auto_ban_after"]:
+                self.log_debug("%s: only %d of %d warnings, resuming warnings instead of banning",
+                               (user, num_strikes, self.settings["auto_ban_after"]))
+                self.probed_users[user] = "processed_leecher01"
 
         if self.probed_users[user].startswith("processed_leecher"):
             file_size = os.path.getsize(real_path) / (1024 * 1024)

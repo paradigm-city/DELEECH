@@ -111,6 +111,8 @@ Before the final ban in the normal warning path, DELEECH performs one more share
 - If the shares are still insufficient, the ban takes effect when their next upload starts.
 - If the user has not answered the request by the time their next upload starts, they are banned as well. If a late answer shows sufficient shares, the ban is lifted again.
 
+If `auto_ban_after` is raised while a user is waiting to be banned, they go back to receiving warnings until the new limit is reached.
+
 ### Ban duration growth (Fibonacci & Exponential)
 
 Ban length escalates with recidivism (`unban_count`). By default, DELEECH uses a **Fibonacci progression**:
@@ -136,7 +138,7 @@ ban_days = int(10 ** (unban_count / 5))
 
 ### Automatic unban
 
-When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state, including the uploaded volume counted towards the quota. The user's shares are checked again the next time they queue an upload.
+When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state, including the uploaded volume counted towards the quota. The user's shares are checked again the next time they queue an upload. Bans with neither a recorded end date nor an active strike date are not lifted automatically.
 
 ### Upload quota
 
