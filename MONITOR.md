@@ -12,16 +12,17 @@ The **DELEECH Monitor** is an integrated graphical user interface tab embedded d
 By providing transparent inspection and real-time feedback, the monitor eliminates the "black box" behavior of automated anti-leeching.
 
 ```
-+-------------------------------------------------------------------------------------------------------------------+
-|  [Filter: text...   ]       [Refresh] [Browse Shares] [Unban Selected] [Reset Strikes] [Revert DB Backup]         |
-|  Tracked Leechers: 42 | Currently Banned: 3 | Cumulative Upload: 1,248.5 MB                                      |
-+-------------------------------------------------------------------------------------------------------------------+
-| Leecher    | Status                          | Strikes | Total | Uploaded / Quota | Ban Expiry         | Unbans  |
-+------------+---------------------------------+---------+-------+------------------+--------------------+---------+
-| BadUser01  | Banned temporarily              |    3    |   5   | 204.2 / 200 MB   | 2026-09-18 14:22   |    1    |
-| SneakyPeer | Checking share list             |    1    |   1   |  45.0 / 200 MB   | -                  |    0    |
-| HeavyLeech | Leecher, warned (2 strikes)     |    2    |   2   | 188.0 / 200 MB   | -                  |    0    |
-+----------------------------------------------------------------------------------------------------+
++-----------------------------------------------------------------------------------------------------------+
+|                         Leechers (42)  Banned (3)                [Browse] [Unban] [Reset] [Tools] [Config] |
++-----------------------------------------------------------------------------------------------------------+
+| [All v] [Filter users, status and reason...]                                                              |
++------------+-------------------------------+------------------+---------+--------------------+--------+------------------+
+| User       | Status                        | Reason           | Strikes | Downloaded / Quota | Unbans | Last Activity    |
++------------+-------------------------------+------------------+---------+--------------------+--------+------------------+
+| BadUser01  | Banned until 2026-09-18 14:22 | 3 warnings       |    3    | 104.2 / 200 MB     |   2    | Today 14:22      |
+| SneakyPeer | Leecher, warned (1 strike)    | No files shared  |    1    |  45.0 / 200 MB     |   0    | Today 09:10      |
+| BotName42  | Banned permanently            | Name pattern     |    0    |   0.0 / 200 MB     |   0    | Yesterday 20:51  |
++------------+-------------------------------+------------------+---------+--------------------+--------+------------------+
 ```
 
 ---
@@ -59,8 +60,8 @@ flowchart TD
         TabHandler["DeleechTabHandler Protocol Adapter"]
         UIPage["Root Gtk.Box ('deleech')"]
         Toolbar["Dynamic Toolbar & Action Buttons"]
-        FilterEntry["Search / Filter Entry"]
-        StatsLabel["Metrics Summary Label"]
+        FilterEntry["View Selector & Filter Entry"]
+        StatsLabel["Counters (Leechers, Banned)"]
         DeleechTree["Nicotine+ TreeView (Gtk.ScrolledWindow)"]
     end
 
@@ -153,37 +154,37 @@ graph TD
 
     subgraph PageContainer["page_container: Gtk.Box (Margins: 6px, Spacing: 6px)"]
         ToolbarBox["toolbar: Gtk.Box (Dynamic Toolbar)"]
-        StatsBox["self.stats_label: Gtk.Label (Summary Metrics)"]
+        FilterBox["filter_box: Gtk.Box (View & Filter)"]
         ScrollBox["scrolled: Gtk.ScrolledWindow (VExpand: True, HExpand: True)"]
     end
 
     subgraph ToolbarHierarchy["Toolbar Content"]
         StartContent["toolbar_start_content: Gtk.Box (Align: Start)"]
         EndContent["toolbar_end_content: Gtk.Box (Align: End)"]
-        Filter["self.filter_entry: Gtk.Entry ('Filter leechers...')"]
-        BtnRefresh["btn_refresh: Gtk.Button ('Refresh')"]
-        BtnBrowse["btn_browse: Gtk.Button ('Browse Shares')"]
-        BtnUnban["btn_unban: Gtk.Button ('Unban Selected')"]
-        BtnReset["btn_reset: Gtk.Button ('Reset Strikes')"]
+        Counters["self.leecher_counter, self.banned_counter"]
+        View["self.view_combobox: ComboBox (All, Active, Banned, Inactive)"]
+        Filter["self.filter_entry: Gtk.Entry"]
+        Buttons["Icon buttons: Browse Shares, Unban Selected, Reset Strikes, Configure"]
+        Tools["Tools menu: Refresh, Suggest Name Patterns, Restore Latest Backup"]
     end
 
     subgraph TreeViewContainer["Nicotine+ TreeView Component"]
         TreeWidget["self.treeview: TreeView (multi_select=True, persistent_sort=True)"]
-        ListStore["Gtk.ListStore (8 Visible + 4 Hidden GObject Data Columns)"]
+        ListStore["Gtk.ListStore (9 Text + 6 Hidden GObject Data Columns)"]
     end
 
     UIPage --> PageContainer
     PageContainer --> ToolbarBox
-    PageContainer --> StatsBox
+    PageContainer --> FilterBox
     PageContainer --> ScrollBox
 
     ToolbarBox --> StartContent
     ToolbarBox --> EndContent
-    StartContent --> Filter
-    EndContent --> BtnRefresh
-    EndContent --> BtnBrowse
-    EndContent --> BtnUnban
-    EndContent --> BtnReset
+    StartContent --> Counters
+    EndContent --> Buttons
+    EndContent --> Tools
+    FilterBox --> View
+    FilterBox --> Filter
 
     ScrollBox --> TreeWidget
     TreeWidget --> ListStore
@@ -195,8 +196,8 @@ Nicotine+'s main window switches toolbars dynamically when the user tabs between
 
 - **`page` & `content`**: The root `Gtk.Box` page widget.
 - **`toolbar`**: The secondary container for standard toolbar mode.
-- **`toolbar_start_content`**: Contains the live filter input (`Gtk.Entry`). When header bar mode is active, `MainWindow` elevates this widget into the primary titlebar.
-- **`toolbar_end_content`**: Contains the action buttons (*Refresh*, *Browse Shares*, *Unban Selected*, *Reset Strikes*). In header bar mode, this docks into `window.header_end_container`.
+- **`toolbar_start_content`**: Contains the counters, like in the Downloads and Uploads tabs. When header bar mode is active, `MainWindow` elevates this widget into the primary titlebar.
+- **`toolbar_end_content`**: Contains the icon buttons and the *Tools* menu. In header bar mode, this docks into `window.header_end_container`.
 - **`toolbar_default_widget`**: Directs default keyboard focus to the search filter entry.
 - **`on_focus()`**: Automatically redirects focus to the TreeView for immediate arrow-key navigation.
 
@@ -224,9 +225,9 @@ flowchart LR
             ColStrikesText["'3'"]
             ColTotalText["'7'"]
             ColUpText["'128.5 / 200 MB'"]
-            ColExpiryText["'-'"]
+            ColReason["'Shares too little'"]
             ColUnbanText["'1'"]
-            ColDateText["'2026-09-14 21:30'"]
+            ColDateText["'Today 21:30'"]
         end
 
         subgraph HiddenCols["Hidden GObject Typed Sort Columns"]
@@ -234,13 +235,14 @@ flowchart LR
             ColTotalData["strikes_total_data: TYPE_UINT (7)"]
             ColUpData["uploaded_data: TYPE_UINT64 (131584 KB)"]
             ColUnbansData["unbans_data: TYPE_UINT (1)"]
+            ColDateData["last_activity_data: TYPE_UINT64 (Unix time)"]
         end
     end
 
     subgraph ColumnSortMapping["TreeView Column Definition"]
         ViewStrikes["Column 'Strikes' -> sort_column: 'strikes_data'"]
         ViewTotal["Column 'Total Strikes' -> sort_column: 'strikes_total_data'"]
-        ViewUp["Column 'Uploaded / Quota' -> sort_column: 'uploaded_data'"]
+        ViewUp["Column 'Downloaded / Quota' -> sort_column: 'uploaded_data'"]
         ViewUnbans["Column 'Unbans' -> sort_column: 'unbans_data'"]
     end
 
@@ -260,15 +262,17 @@ flowchart LR
 
 | Column ID | Visible Header | Type | Width | Sort Column | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `user` | **Leecher** | Text | 150 px | Self (Ascending) | Peer username; acts as unique row iterator key. |
-| `status` | **Status** | Text | 210 px | Self | Current enforcement status or state machine badge. |
-| `strikes` | **Strikes** | Number | 75 px | `strikes_data` (UINT) | Current warning strikes count (default sort: Descending). |
+| `user` | **User** | Text | 150 px | Self (Ascending) | Peer username; acts as unique row iterator key. |
+| `status` | **Status** | Text | 210 px | Self | Current enforcement status or state machine badge. Includes the end of a ban. |
+| `reason` | **Reason** | Text | 160 px | Self | Why the user is a leecher or banned. Stored in the `reasons` table, or derived for older records. |
+| `strikes` | **Strikes** | Number | 75 px | `strikes_data` (UINT) | Current warning strikes count. |
 | `strikes_total`| **Total Strikes** | Number | 95 px | `strikes_total_data` (UINT) | Cumulative lifetime strike count. |
-| `uploaded` | **Uploaded / Quota**| Text | 140 px | `uploaded_data` (UINT64) | Bandwidth transferred vs configured leecher limit (in MB). |
-| `ban_expiry` | **Ban Expiry** | Text | 160 px | Self | ISO timestamp when ban unlocks (or `-` if not banned). |
-| `unbans` | **Unbans** | Number | 75 px | `unbans_data` (UINT) | Number of times the peer has been unbanned. |
-| `last_activity`| **Last Activity**| Text | 160 px | Self | Timestamp of most recent strike, scan, or session event. |
+| `uploaded` | **Downloaded / Quota**| Text | 140 px | `uploaded_data` (UINT64) | Bandwidth transferred vs configured leecher limit (in MB). |
+| `unbans` | **Unbans** | Number | 75 px | `unbans_data` (UINT) | Number of times the peer has been unbanned. A high number indicates a notorious leecher. |
+| `last_activity`| **Last Activity**| Text | 160 px | `last_activity_data` (UINT64) | Local time of the most recent strike (default sort: Descending). |
 | `rudeness` | **Rud-o-meter** | Text | 150 px | `rudeness_data` (UINT) | Highest rudeness score of the last 90 days and the reaction to it (or `-`). |
+
+*Total Strikes* and *Rud-o-meter* are hidden by default. Right-click a column header to show them.
 
 ### 5.2 Persistence of Sort & Column Preferences
 
@@ -289,15 +293,15 @@ flowchart TD
     TriggerCall --> IdleSchedule["GLib.idle_add(self.refresh_ui)"]
 
     subgraph RefreshPipeline["refresh_ui() Execution"]
-        ReadDB["1. Query SQLite: SELECT ... FROM strikes ORDER BY is_banned DESC, strikes DESC"]
-        MergeMemory["2. Merge in-memory active sessions (self.probed_users)"]
-        ComputeStats["3. Compute totals: Tracked, Banned, Cumulative MB"]
-        UpdateStatsLabel["4. Update stats_label text with filter note"]
+        ReadDB["1. Query SQLite: strikes, reasons, rudeness (_get_monitor_records)"]
+        MergeMemory["2. Merge active sessions (self.probed_users) and users banned by name pattern"]
+        ComputeStats["3. Count active leechers and banned users"]
+        UpdateStatsLabel["4. Update the counters"]
 
         CaptureSelection["5. Capture active selection: selected_users = [row.user ...]"]
         
         FilterLoop{"6. For each record in records"}
-        MatchQuery{"Matches filter text?"}
+        MatchQuery{"Matches view and filter text?"}
         RowExists{"User key in treeview.iterators?"}
 
         InPlaceUpdate["treeview.set_row_values(iter, column_ids, values)"]
@@ -360,7 +364,7 @@ stateDiagram-v2
 
 | State Machine State | Displayed Badge in Monitor | Condition |
 | :--- | :--- | :--- |
-| `is_banned == 1` | `Banned temporarily` or `Banned permanently` | User is currently banned in `core.network_filter`. Permanent bans have no `ban_end_date`. |
+| Banned in `core.network_filter` | `Banned until <date>`, `Banned permanently` or `Ban expired, lifted when seen` | Permanent bans have no `ban_end_date`. Expired bans are lifted when the user comes online. |
 | `pending_ban` | `Ban at next upload` | Final warning issued; ban will trigger on next transfer start. |
 | `check_before_ban` | `Final check before ban` | User is undergoing last-chance direct peer share audit before ban. |
 | `leecher_exceeded_quota` | `Quota exceeded` | User exceeded maximum allowed bandwidth transfer without sharing. |
@@ -381,7 +385,7 @@ The monitor toolbar and row actions give the operator full manual control over t
 flowchart TD
     subgraph UIControls["User Actions"]
         ActFilter["Typing in Filter Entry"]
-        ActRefresh["Click 'Refresh' Button"]
+        ActRefresh["Click 'Refresh' in the Tools menu"]
         ActBrowse["Click 'Browse Shares' or Double-Click Row"]
         ActUnban["Click 'Unban Selected'"]
         ActReset["Click 'Reset Strikes'"]
@@ -396,7 +400,7 @@ flowchart TD
     end
 
     subgraph Effects["System Effects"]
-        EffFilter["Filters visible rows in real-time by username or status"]
+        EffFilter["Filters visible rows in real-time by user name, status or reason"]
         EffRefresh["Refetches SQLite database and active session states"]
         EffBrowse["core.userbrowse.browse_user(username) in Nicotine+"]
         EffUnban["unstrike_leecher(user) -> Unbans in core and clears ban in DB"]
@@ -417,14 +421,17 @@ flowchart TD
 
 - **Search Filter Entry**:
   - Live, debounced text search.
-  - Matches case-insensitively against both **Username** and **Status** (e.g., typing `banned` displays all currently banned users; typing a username isolates that peer).
-- **Refresh**:
+  - Matches case-insensitively against **User**, **Status** and **Reason** (e.g., typing `pattern` displays all users banned by name pattern).
+- **View Selector**:
+  - Shows all, active, banned or inactive users. Always starts with *All*. The counters switch the view as well.
+- **Refresh** (Tools menu):
   - Manually re-reads `deleech.db` and merges active session states.
 - **Browse Shares**:
   - Direct integration with `core.userbrowse.browse_user(user)`.
   - Opens Nicotine+'s native share browser tab for the selected peer.
   - Also triggered by **double-clicking** any row or pressing **Enter**.
 - **Unban Selected**:
+  - Only enabled if at least one selected user is banned. Other selected users are left alone.
   - Supports multi-selection.
   - Invokes `self.unstrike_leecher(user, lift_manual_ban=True)`, which also lifts manual bans:
     - Removes peer from Nicotine+'s active ban filter (`core.network_filter.unban_user`).
@@ -433,8 +440,9 @@ flowchart TD
   - Supports multi-selection.
   - Resets active strike count, uploaded MB, and status flags back to zero in the database while retaining lifetime audit history (`strikes_total`).
   - Sets active state to `"okay"`, giving the peer a clean slate.
+- *Unban* and *Reset Strikes* ask for confirmation if they apply to more than one user.
 - **Right-Click Context Menu**:
-  - Offers *Reset Strikes* for the selected rows.
+  - Offers *Browse Shares*, *Unban* and *Reset Strikes* for the selected rows.
   - Includes Nicotine+'s native **User Actions** submenu (`UserPopupMenu`): profile, private message, browse files, add buddy, ban/ignore user or IP, show IP address, private rooms.
   - With multiple rows selected, *User Actions* lists one submenu per user (up to 20).
 
@@ -447,10 +455,10 @@ The monitor tab can be toggled or configured in the plugin settings (`PLUGININFO
 - **`show_ui_tab`** (Boolean, default: `True`):
   - When `True`, the DELEECH tab is created and attached to the main window.
   - When `False`, DELEECH runs as a silent headless background daemon without allocating GTK widgets.
-- **`sort_column`** (String, default: `"strikes"`):
+- **`sort_column`** (String, default: `"last_activity"`):
   - Preserves the user's selected sort column.
 - **`sort_order`** (String, default: `"descending"`):
   - Preserves sort orientation (`"ascending"` or `"descending"`).
 - **`leecher_quota_mb`** (Integer, default: `200`):
-  - Displayed in the `Uploaded / Quota` column as the maximum threshold before an automatic quota ban triggers.
+  - Displayed in the `Downloaded / Quota` column as the maximum threshold before an automatic quota ban triggers.
 

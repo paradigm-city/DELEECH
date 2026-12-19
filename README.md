@@ -262,14 +262,18 @@ The plugin defines the following user-facing settings:
 When `show_ui_tab` is enabled, DELEECH embeds a dedicated tab directly into the Nicotine+ main window.
 
 ### Features
-- **Live User Monitor**: Visual `TreeView` displaying tracked leechers, current status (such as `Banned temporarily`, `Ban at next upload`, `Leecher, warned` or `Checking share list`), active/lifetime strikes, uploaded data vs. quota (`mb_uploaded / quota_mb`), ban expiration date, unban count, and last strike timestamp.
-- **Search & Filter**: Real-time username filtering via a search entry; filter text is persisted across restarts.
-- **Interactive Management Actions**:
-  - **Refresh**: Re-queries the SQLite database and updates the view instantly.
-  - **Reset Strikes**: Clears active strikes and warnings for the selected user, giving them a fresh start. Rud-o-meter results are removed as well.
-  - **Unban Selected**: Immediately lifts the network filter ban for the selected user and resets ban expiry.
-  - **Browse Shares**: Opens Nicotine+'s native share browser for the selected user to manually inspect their files.
-  - **Right-Click Menu**: Reset Strikes plus Nicotine+'s standard *User Actions* submenu (profile, message, browse, buddy, ban/ignore, IP).
+- **User List**: Leechers, users being checked and banned users, with status, reason, strikes, downloaded data vs. quota, unbans (a high number indicates a notorious leecher), and last activity. More columns (total strikes, rud-o-meter) can be shown by right-clicking a column header.
+- **Banned Users**: Includes users banned by name pattern. Bans you set by hand are only shown if the user has a DELEECH record.
+- **Reason**: Why someone is a leecher (`No files shared`, `Shares too little`, `No share list sent`) or banned (such as `3 warnings`, `Quota exceeded`, `Name pattern`, `Rudeness`, `By hand`). For users recorded by older versions, the reason is derived from the available data.
+- **Views & Filter**: Show all, active, banned or inactive users, and filter by user name, status or reason. The filter text is kept across restarts, the view always starts with *All*.
+- **Counters**: Active leechers and banned users in the title bar. Click on a number to show these users.
+- **Buttons** (also in the right-click menu, along with Nicotine+'s *User Actions*):
+  - **Browse Shares**: Opens Nicotine+'s share browser for the selected user.
+  - **Unban Selected**: Lifts the ban of the selected users, including bans set by hand. Only available if a banned user is selected, other selected users are left alone. Users whose name matches a banned pattern are banned again when they queue a file.
+  - **Reset Strikes**: Clears the strikes of the selected users. Rud-o-meter results are removed as well.
+  - Both ask for confirmation if they apply to more than one user.
+  - **Tools**: *Refresh*, *Suggest Name Patterns* and *Restore Latest Backup* (asks for confirmation).
+  - **Configure DELEECH**: Opens the plugin preferences.
 - **Headless & Cross-GTK Resilience**: Dispatches UI updates via `GLib.idle_add` for thread safety, safely degrades when running in CLI/headless mode, and adapts to both GTK 3 and GTK 4 container models.
 
 ---
@@ -347,7 +351,7 @@ DELEECH manages safety backups in the `deleech_backups/` subfolder inside the Ni
    - DELEECH automatically prunes older startup backups, keeping at most **10** backups.
 2. **Reverting to Latest Backup**:
    - **In Configuration**: Navigate to **Preferences → Plugins → DELEECH → Settings**. A dedicated **Database Backups** section displays the latest backup timestamp and provides a **Revert to Latest Backup** button.
-   - **In Monitor Tab**: A **Revert DB Backup** button is also available directly in the DELEECH Monitor toolbar.
+   - **In Monitor Tab**: Choose **Tools → Restore Latest Backup**.
 3. **Replaced Database Archival**:
    - When a revert is initiated, the currently active database is archived before being overwritten: `deleech_replaced_YYYY-MM-DD_HH-MM-SS.db`.
    - DELEECH automatically prunes older replacement archives, keeping at most **10** replaced database files.
@@ -360,12 +364,12 @@ DELEECH includes an integrated GTK4 / Adwaita monitor tab docked directly into t
 
 ### Features
 - **Live Surveillance**: Shows real-time leecher states (such as `Leecher, warned`, `Ban at next upload`, `Checking share list`, `Banned permanently` or `Quota exceeded`).
-- **Metrics Summary**: Live counter for tracked peers, active bans, and cumulative bandwidth consumed by leechers.
+- **Counters**: Active leechers and banned users. The tooltip shows how much leechers downloaded in total.
 - **Auto-Refreshing UI**: The tracking list and metrics automatically refresh at configurable intervals (default: 30 seconds) via a background GLib timer, ensuring you always see up-to-date ban timers and status without manual interaction.
 - **Accurate Numeric Sorting**: Backed by typed GObject columns (`UINT`, `UINT64`) so strikes, upload sizes, and unban counts sort accurately instead of alphabetically.
 - **Persistent Preferences**: Column layouts, widths, and sort order are saved across restarts.
 - **Interactive Controls**:
-  - Live search filter by username or status.
+  - Views (all, active, banned, inactive) and a live filter by user name, status or reason.
   - Multi-select manual unban (`Unban Selected`).
   - Multi-select strike forgiveness (`Reset Strikes`).
   - Direct share browser access (`Browse Shares` or double-clicking any row).

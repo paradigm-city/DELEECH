@@ -10,7 +10,7 @@
 
 from pynicotine.pluginsystem import BasePlugin
 from pynicotine.config import config
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import os
 import shutil
@@ -66,6 +66,11 @@ class Plugin(BasePlugin):
         (50, 10),     # Bots with random names of 12 capitals and digits
     }
 
+    # Monitor: (label, ID)
+    MONITOR_VIEWS = [("All", "all"), ("Active", "active"), ("Banned", "banned"), ("Inactive", "inactive")]
+    MONITOR_LAYOUT = 3
+    HIDDEN_COLUMNS = {"strikes_total", "rudeness"}
+
     STATE_DESCRIPTIONS = {
         "requesting_stats": "Checking",
         "requesting_shares": "Checking share list",
@@ -94,7 +99,7 @@ class Plugin(BasePlugin):
             "min_shared_mb": 50,
             "min_avg_file_kb": 500,
             "ban_progression": "fibonacci",
-            "sort_column": "strikes",
+            "sort_column": "last_activity",
             "sort_order": "descending",
             "filter_text": "",
             "verified_cache_days": 14,
@@ -103,6 +108,7 @@ class Plugin(BasePlugin):
             "debug_log": False,
             "schema_version": 5,
             "logged_name_patterns": [],
+            "monitor_layout": 1,
             "banned_name_patterns": "^LeecherNameHere",
             "rude_provider": rudometer.PROVIDER_OFF,
             "rude_trial_mode": True,
@@ -278,7 +284,12 @@ class Plugin(BasePlugin):
         self.treeview = None
         self.popup_menu = None
         self.popup_menu_users = None
-        self.stats_label = None
+        self.popup_menu_tools = None
+        self.view_combobox = None
+        self.leecher_counter = None
+        self.banned_counter = None
+        self.unban_button = None
+        self._view = "all"
         self.filter_entry = None
         self._filter_text = ""
         self.window = None
@@ -642,6 +653,12 @@ class Plugin(BasePlugin):
             self.csr.execute("CREATE INDEX IF NOT EXISTS idx_verified_user ON verified_peers(user);")
             self.conn.commit()
             db_version = 4
+
+        # All reasons can be lost without harm, so there is no migration
+        self.csr.execute(
+            "CREATE TABLE IF NOT EXISTS reasons("
+            "user TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT, created_at DATETIME, PRIMARY KEY (user, kind))"
+        )
 
         if db_version < 5:
             self.log_debug("update schema to version 5")
@@ -1021,6 +1038,7 @@ class Plugin(BasePlugin):
             self.conn.commit()
         except Exception:
             pass
+        self._set_reason(user, "leecher", "No files shared" if num_files <= 0 else "Shares too little")
         self.log_debug("%s: not sharing enough (%s files in %s folders), treated as leecher, warning at next upload",
                        (user, num_files, num_folders))
         self.trigger_ui_refresh()
@@ -1028,6 +1046,7 @@ class Plugin(BasePlugin):
     def _accept_user(self, user, num_files, num_folders, shared_size, source):
         self.probed_users[user] = "okay"
         self.unstrike_leecher(user)
+        self._clear_reason(user, "leecher")
         self.log_debug("%s: okay, sharing %s files in %s folders (%s).", (user, num_files, num_folders, source))
         try:
             self.csr.execute(
@@ -1103,6 +1122,9 @@ class Plugin(BasePlugin):
         if state != "requesting_shares":
             return
 
+        if not request.server_counts:
+            self._set_reason(user, "leecher", "No share list sent")
+
         if request.server_counts:
             self._accept_user(user, *request.server_counts, source="server, unverified")
         elif request.has_upload_started:
@@ -1160,6 +1182,7 @@ class Plugin(BasePlugin):
         if matched_pattern:
             if not self.core.network_filter.is_user_banned(user):
                 self.log_debug("%s: name matches banned pattern '%s', banning immediately.", (user, matched_pattern))
+                self._set_reason(user, "ban", "Name pattern")
                 self.core.network_filter.ban_user(user)
             return
 
@@ -1221,8 +1244,10 @@ class Plugin(BasePlugin):
         else:
             # Unbanned outside the plugin: drop the old end date, so it isn't applied to a later manual ban
             self.csr.execute("update strikes set is_banned=0, ban_end_date=NULL where is_banned=1 and leecher=?", [user])
-            if self.csr.rowcount > 0:
-                self.conn.commit()
+            is_unbanned = self.csr.rowcount > 0
+            self._clear_reason(user, "ban")
+
+            if is_unbanned:
                 self.trigger_ui_refresh()
 
     def user_stats_notification(self, user, stats):
@@ -1293,6 +1318,8 @@ class Plugin(BasePlugin):
                 self.csr.execute("update strikes set is_banned=1, ban_end_date=?, last_state=? where leecher=?",
                                  [ban_end_date, self.probed_users[user], user])
                 self.conn.commit()
+                self._set_reason(user, "ban", "Quota exceeded" if self.probed_users[user] == "leecher_exceeded_quota"
+                                 else f"{num_strikes} warnings")
                 self.core.network_filter.ban_user(user)
                 if self.settings["ban_message"]:
                     self._warned_users.add(user)
@@ -1336,6 +1363,7 @@ class Plugin(BasePlugin):
 
             self.log("%s: unban", user)
             self.core.network_filter.unban_user(user)
+            self._clear_reason(user, "ban")
             self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL, "
                              "mb_uploaded=0, last_state=NULL where leecher=?", [user])
             self.conn.commit()
@@ -1598,6 +1626,7 @@ class Plugin(BasePlugin):
 
         if not is_trial:
             # Bans without an end date are never lifted automatically
+            self._set_reason(user, "ban", "Rudeness")
             self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=NULL, last_state=NULL WHERE leecher=?", [user])
             self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
             self.conn.commit()
@@ -1614,6 +1643,7 @@ class Plugin(BasePlugin):
         days = self.bans_2_days((self.csr.fetchone()[0] or 0) + 1)
 
         if not is_trial:
+            self._set_reason(user, "ban", "Rudeness")
             self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=?, last_state=NULL WHERE leecher=?",
                              [str(datetime.now() + timedelta(days=days)), user])
             self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
@@ -1854,9 +1884,10 @@ class Plugin(BasePlugin):
                         destructive_response_id="revert",
                         callback=lambda d, resp, data: do_revert() if resp == "revert" else None
                     )
-                    dlg.show()
-                except Exception:
-                    do_revert()
+                    dlg.present()
+                except Exception as error:
+                    # Never replace the database without asking
+                    info_label.set_text(f"Revert failed: {error}")
 
             btn_revert.connect("clicked", on_revert_btn_clicked)
             self._pack_widget(backup_row, btn_revert)
@@ -1980,48 +2011,68 @@ class Plugin(BasePlugin):
         toolbar_start_content.set_visible(True)
         self._pack_widget(toolbar_content, toolbar_start_content, expand=True, fill=True)
 
-        self.filter_entry = Gtk.Entry()
-        self.filter_entry.set_placeholder_text("Filter leechers...")
-        self.filter_entry.set_width_chars(25)
-        saved_filter = self.settings.get("filter_text", "")
-        if saved_filter:
-            self._filter_text = saved_filter
-            self.filter_entry.set_text(saved_filter)
-        self.filter_entry.connect("changed", self._on_filter_changed)
-        self._pack_widget(toolbar_start_content, self.filter_entry)
+        # Same look as the counters of the Downloads and Uploads tabs
+        self.leecher_counter = self._add_counter(toolbar_start_content, "Leechers", "active")
+        self.banned_counter = self._add_counter(toolbar_start_content, "Banned", "banned", margin_end=18)
 
         toolbar_end_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         toolbar_end_content.set_valign(Gtk.Align.CENTER)
         toolbar_end_content.set_visible(True)
         self._pack_widget(toolbar_content, toolbar_end_content)
 
-        btn_refresh = Gtk.Button(label="Refresh")
-        btn_refresh.connect("clicked", self._on_refresh_clicked)
-        self._pack_widget(toolbar_end_content, btn_refresh)
+        self._add_icon_button(toolbar_end_content, "folder-symbolic", "Browse Shares", self._on_browse_clicked)
+        self.unban_button = self._add_icon_button(
+            toolbar_end_content, "changes-allow-symbolic", "Unban Selected Users", self._on_unban_clicked)
+        self.unban_button.set_sensitive(False)
+        self._add_icon_button(
+            toolbar_end_content, "edit-clear-symbolic", "Reset Strikes of Selected Users", self._on_reset_clicked)
 
-        btn_browse = Gtk.Button(label="Browse Shares")
-        btn_browse.connect("clicked", self._on_browse_clicked)
-        self._pack_widget(toolbar_end_content, btn_browse)
+        from pynicotine.gtkgui.widgets.popupmenu import PopupMenu, UserPopupMenu
 
-        btn_unban = Gtk.Button(label="Unban Selected")
-        btn_unban.connect("clicked", self._on_unban_clicked)
-        self._pack_widget(toolbar_end_content, btn_unban)
+        tools_button = Gtk.MenuButton(tooltip_text="Tools", visible=True)
+        tools_icon = Gtk.Image(icon_name="view-more-symbolic", visible=True)
 
-        btn_reset = Gtk.Button(label="Reset Strikes")
-        btn_reset.connect("clicked", self._on_reset_clicked)
-        self._pack_widget(toolbar_end_content, btn_reset)
+        if hasattr(tools_button, "set_child"):
+            tools_button.set_child(tools_icon)
+        else:
+            tools_button.add(tools_icon)
 
-        btn_revert = Gtk.Button(label="Revert DB Backup")
-        btn_revert.connect("clicked", self._on_revert_backup_clicked)
-        self._pack_widget(toolbar_end_content, btn_revert)
+        self.popup_menu_tools = PopupMenu(window.application)
+        self.popup_menu_tools.add_items(
+            ("#" + "Refresh", self._on_refresh_clicked),
+            ("#" + "Suggest Name Patterns\u2026", self._on_name_patterns_clicked),
+            ("", None),
+            ("#" + "Restore Latest Backup\u2026", self._on_revert_backup_clicked)
+        )
+        self.popup_menu_tools.set_menu_button(tools_button)
+        self.popup_menu_tools.update_model()
+        self._pack_widget(toolbar_end_content, tools_button)
+
+        self._add_icon_button(
+            toolbar_end_content, "emblem-system-symbolic", "Configure DELEECH", self._on_configure_clicked)
 
         # Toolbar is the first child of page_container
         self._pack_widget(page_container, toolbar)
 
-        # Status summary label
-        self.stats_label = Gtk.Label(label="DELEECH: Initializing monitor...")
-        self.stats_label.set_halign(Gtk.Align.START)
-        self._pack_widget(page_container, self.stats_label)
+        # View and filter
+        filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, visible=True)
+        self._pack_widget(page_container, filter_box)
+
+        from pynicotine.gtkgui.widgets.combobox import ComboBox
+
+        self.view_combobox = ComboBox(
+            container=filter_box, items=self.MONITOR_VIEWS, item_selected_callback=self._on_view_selected)
+        self.view_combobox.set_selected_id(self._view)
+
+        self.filter_entry = Gtk.Entry(visible=True)
+        self.filter_entry.set_placeholder_text("Filter users, status and reason\u2026")
+        self.filter_entry.set_width_chars(35)
+        saved_filter = self.settings.get("filter_text", "")
+        if saved_filter:
+            self._filter_text = saved_filter
+            self.filter_entry.set_text(saved_filter)
+        self.filter_entry.connect("changed", self._on_filter_changed)
+        self._pack_widget(filter_box, self.filter_entry)
 
         # ScrolledWindow & TreeView
         scrolled = Gtk.ScrolledWindow()
@@ -2037,9 +2088,8 @@ class Plugin(BasePlugin):
         columns = {
             "user": {
                 "column_type": "text",
-                "title": "Leecher",
+                "title": "User",
                 "width": 150,
-                "default_sort_type": "ascending",
                 "iterator_key": True,
             },
             "status": {
@@ -2047,12 +2097,16 @@ class Plugin(BasePlugin):
                 "title": "Status",
                 "width": 210,
             },
+            "reason": {
+                "column_type": "text",
+                "title": "Reason",
+                "width": 160,
+            },
             "strikes": {
                 "column_type": "number",
                 "title": "Strikes",
                 "width": 75,
                 "sort_column": "strikes_data" if has_gobject else "strikes",
-                "default_sort_type": "descending",
             },
             "strikes_total": {
                 "column_type": "number",
@@ -2062,14 +2116,9 @@ class Plugin(BasePlugin):
             },
             "uploaded": {
                 "column_type": "text",
-                "title": "Uploaded / Quota",
+                "title": "Downloaded / Quota",
                 "width": 140,
                 "sort_column": "uploaded_data" if has_gobject else "uploaded",
-            },
-            "ban_expiry": {
-                "column_type": "text",
-                "title": "Ban Expiry",
-                "width": 160,
             },
             "unbans": {
                 "column_type": "number",
@@ -2081,6 +2130,8 @@ class Plugin(BasePlugin):
                 "column_type": "text",
                 "title": "Last Activity",
                 "width": 160,
+                "sort_column": "last_activity_data" if has_gobject else "last_activity",
+                "default_sort_type": "descending",
             },
             "rudeness": {
                 "column_type": "text",
@@ -2096,11 +2147,22 @@ class Plugin(BasePlugin):
             columns["uploaded_data"] = {"data_type": GObject.TYPE_UINT64}
             columns["unbans_data"] = {"data_type": GObject.TYPE_UINT}
             columns["rudeness_data"] = {"data_type": GObject.TYPE_UINT}
+            columns["last_activity_data"] = {"data_type": GObject.TYPE_UINT64}
 
         # Seed and ensure config.sections["columns"]["deleech"] exists for persistence
         try:
             from pynicotine.config import config
             if hasattr(config, "sections") and "columns" in config.sections:
+                if self.settings["monitor_layout"] < self.MONITOR_LAYOUT:
+                    # Start with the new default columns once, the user can show the others again
+                    config.sections["columns"]["deleech"] = {
+                        column_id: {"visible": column_id not in self.HIDDEN_COLUMNS, "width": column["width"]}
+                        for column_id, column in columns.items() if "title" in column
+                    }
+                    self.settings["monitor_layout"] = self.MONITOR_LAYOUT
+                    self.settings["sort_column"] = "last_activity"
+                    self.settings["sort_order"] = "descending"
+
                 col_conf = config.sections["columns"].setdefault("deleech", {})
                 has_sort = any("sort" in props for props in col_conf.values() if isinstance(props, dict))
                 if not has_sort:
@@ -2119,6 +2181,7 @@ class Plugin(BasePlugin):
             multi_select=True,
             persistent_sort=True,
             activate_row_callback=self._on_row_activated,
+            select_row_callback=self._update_unban_button,
         )
 
         if hasattr(self.treeview, "model") and self.treeview.model:
@@ -2128,13 +2191,13 @@ class Plugin(BasePlugin):
                 pass
 
         # Right-click context menu with Nicotine+ "User Actions" submenu
-        from pynicotine.gtkgui.widgets.popupmenu import PopupMenu, UserPopupMenu
-
         self.popup_menu_users = UserPopupMenu(window.application, tab_name="deleech")
         self.popup_menu = PopupMenu(
             window.application, parent=self.treeview.widget, callback=self._on_popup_menu
         )
         self.popup_menu.add_items(
+            ("#" + "Browse Shares", self._on_browse_clicked),
+            ("#" + "Unban", self._on_unban_clicked),
             ("#" + "Reset Strikes", self._on_reset_clicked),
             ("", None),
             (">" + "User Actions", self.popup_menu_users)
@@ -2202,6 +2265,54 @@ class Plugin(BasePlugin):
 
         self.log("DELEECH UI tab attached to main window.")
 
+    def _add_counter(self, container, title, view, margin_end=6):
+        """Adds a title with a number next to it. Clicking on the number shows the users it stands for."""
+
+        from gi.repository import Gtk
+        from pynicotine.gtkgui.widgets.theme import add_css_class
+
+        box = Gtk.Box(spacing=6, margin_start=6, margin_end=margin_end, visible=True)
+        heading = Gtk.Label(label=title, visible=True)
+        add_css_class(heading, "heading")
+
+        label = Gtk.Label(label="0", visible=True)
+        add_css_class(label, "bold")
+        add_css_class(label, "dim-label")
+
+        button = Gtk.Button(visible=True)
+        add_css_class(button, "circular")
+        add_css_class(button, "count")
+
+        if hasattr(button, "set_child"):
+            button.set_child(label)
+        else:
+            button.add(label)
+
+        button.connect("clicked", self._on_counter_clicked, view)
+
+        self._pack_widget(box, heading)
+        self._pack_widget(box, button)
+        self._pack_widget(container, box)
+        return label
+
+    def _add_icon_button(self, container, icon_name, tooltip, callback):
+
+        from gi.repository import Gtk
+        from pynicotine.gtkgui.widgets.theme import add_css_class
+
+        button = Gtk.Button(tooltip_text=tooltip, visible=True)
+        icon = Gtk.Image(icon_name=icon_name, visible=True)
+        add_css_class(button, "image-button")
+
+        if hasattr(button, "set_child"):
+            button.set_child(icon)
+        else:
+            button.add(icon)
+
+        button.connect("clicked", callback)
+        self._pack_widget(container, button)
+        return button
+
     def _teardown_ui(self):
         try:
             if self.ui_page is not None:
@@ -2268,7 +2379,7 @@ class Plugin(BasePlugin):
                     except Exception:
                         pass
 
-                for menu in (self.popup_menu, self.popup_menu_users):
+                for menu in (self.popup_menu, self.popup_menu_users, self.popup_menu_tools):
                     if menu is not None:
                         try:
                             menu.destroy()
@@ -2280,7 +2391,11 @@ class Plugin(BasePlugin):
                 self.treeview = None
                 self.popup_menu = None
                 self.popup_menu_users = None
-                self.stats_label = None
+                self.popup_menu_tools = None
+                self.view_combobox = None
+                self.leecher_counter = None
+                self.banned_counter = None
+                self.unban_button = None
                 self.filter_entry = None
                 self.window = None
                 self.log_debug("DELEECH UI tab removed.")
@@ -2356,74 +2471,136 @@ class Plugin(BasePlugin):
 
         return self.STATE_DESCRIPTIONS.get(state, state)
 
+    @staticmethod
+    def _parse_time(value, is_utc=True):
+        """Returns a stored date in local time, or None."""
+
+        try:
+            date = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+
+        return date.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None) if is_utc else date
+
+    @staticmethod
+    def _format_time(date):
+
+        days = (datetime.now().date() - date.date()).days
+
+        if days in (0, 1):
+            return f"{('Today', 'Yesterday')[days]} {date:%H:%M}"
+
+        return f"{date:%Y-%m-%d %H:%M}"
+
+    def _describe_ban(self, ban_end):
+
+        if ban_end is None:
+            return "Banned permanently"
+
+        if ban_end < datetime.now() and self.settings["auto_unban_leechers"]:
+            # Lifted in user_status_notification
+            return "Ban expired, lifted when seen"
+
+        return f"Banned until {ban_end:%Y-%m-%d %H:%M}"
+
+    def _get_monitor_records(self):
+        """Returns everything the monitor shows, by user."""
+
+        is_banned = self.core.network_filter.is_user_banned
+        quota_mb = self.settings.get("leecher_quota_mb", 200)
+        records = {}
+
+        self.csr.execute("SELECT user, kind, reason, created_at FROM reasons")
+        reasons = {(user, kind): (reason, created_at) for user, kind, reason, created_at in self.csr.fetchall()}
+
+        # Highest score of each user, the latest one if there are several
+        self.csr.execute("SELECT user, score, reaction FROM rudeness ORDER BY score, id")
+        rudeness = {user: (score, reaction) for user, score, reaction in self.csr.fetchall()}
+
+        def add(user, status, group, reason="", strikes=0, strikes_total=0, megabytes=0.0, unbans=0, date=None):
+            score, reaction = rudeness.get(user, (0, ""))
+            records[user] = {
+                "user": user, "status": status, "group": group, "reason": reason or "-",
+                "strikes": strikes or 0, "strikes_total": strikes_total or 0, "megabytes": float(megabytes or 0),
+                "uploaded": f"{megabytes or 0:1.1f} / {quota_mb} MB", "unbans": unbans or 0,
+                "last_activity": self._format_time(date) if date else "-",
+                "timestamp": max(int(date.timestamp()), 0) if date else 0,
+                "rudeness": f"{score}/10 ({reaction})" if reaction else "-", "score": score
+            }
+
+        self.csr.execute("SELECT leecher, strikes, COALESCE(laststrikedate, strikedate), strikes_total, unban_count, "
+                         "ban_end_date, mb_uploaded, last_state FROM strikes")
+
+        for user, strikes, date, strikes_total, unbans, ban_end_date, megabytes, last_state in self.csr.fetchall():
+            state = self.probed_users.get(user)
+            # Strikes from before reasons were stored were always given for sharing too little
+            reason = reasons.get((user, "leecher"), ("Shares too little" if strikes else "",))[0]
+
+            if is_banned(user):
+                ban_end = self._parse_time(ban_end_date, is_utc=False)
+                status, group = self._describe_ban(ban_end), "banned"
+
+                if (user, "ban") in reasons:
+                    reason = reasons[user, "ban"][0]
+                elif ban_end is not None:
+                    reason = "Quota exceeded" if last_state == "leecher_exceeded_quota" else "Warnings"
+                else:
+                    reason = "Name pattern" if self._is_name_banned(user) else "By hand"
+
+            elif state == "okay":
+                status, group, reason = self._describe_state(state), "inactive", ""
+            elif state:
+                status, group = self._describe_state(state, strikes), "active"
+            else:
+                status, group = "Inactive" + self._describe_strikes(strikes), "inactive"
+
+            add(user, status, group, reason, strikes, strikes_total, megabytes, unbans, self._parse_time(date))
+
+        # Users being checked in this session
+        for user, state in self.probed_users.items():
+            if user not in records and state != "okay" and not is_banned(user):
+                add(user, self._describe_state(state), "active", reasons.get((user, "leecher"), ("",))[0])
+
+        # Users banned because of their name never get a strike. Leave out other bans, they aren't related to DELEECH.
+        for user in config.sections["server"]["banlist"]:
+            if user in records or not is_banned(user):
+                continue
+
+            if (user, "ban") in reasons:
+                reason, date = reasons[user, "ban"]
+                add(user, self._describe_ban(None), "banned", reason, date=self._parse_time(date))
+            elif self._is_name_banned(user):
+                add(user, self._describe_ban(None), "banned", "Name pattern")
+
+        return records
+
+    def _set_reason(self, user, kind, reason):
+        """Remembers why a user is a leecher or banned, for the monitor. The kind is "leecher" or "ban"."""
+
+        self.csr.execute("INSERT OR REPLACE INTO reasons(user, kind, reason, created_at) "
+                         "VALUES (?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))", [user, kind, reason])
+        self.conn.commit()
+
+    def _clear_reason(self, user, kind):
+        self.csr.execute("DELETE FROM reasons WHERE user=? AND kind=?", [user, kind])
+        self.conn.commit()
+
     def refresh_ui(self):
         if not self.treeview or not self.ui_page:
             return
 
         try:
-            self.csr.execute(
-                "SELECT leecher, strikes, strikedate, is_banned, strikes_total, "
-                "laststrikedate, unban_count, ban_end_date, mb_uploaded, last_state "
-                "FROM strikes ORDER BY is_banned DESC, strikes DESC, mb_uploaded DESC"
+            records = self._get_monitor_records()
+            num_active = sum(data["group"] == "active" for data in records.values())
+            num_banned = sum(data["group"] == "banned" for data in records.values())
+
+            self.leecher_counter.set_text(f"{num_active:,}")
+            self.leecher_counter.get_parent().set_tooltip_text(
+                f"Active leechers, out of {len(records):,} users in the list. "
+                f"Leechers downloaded {sum(data['megabytes'] for data in records.values()) / 1024:,.1f} GB in total."
             )
-            db_rows = self.csr.fetchall()
-            quota_mb = self.settings.get("leecher_quota_mb", 200)
-
-            # Highest score of each user, the latest one if there are several
-            self.csr.execute("SELECT user, score, reaction FROM rudeness ORDER BY score, id")
-            rudeness = {user: (score, reaction) for user, score, reaction in self.csr.fetchall()}
-
-            records = {}
-            total_banned = 0
-            total_mb = 0.0
-
-            for row in db_rows:
-                user, strikes, sdate, is_banned, total_s, last_sdate, unbans, ban_end, mb_up, last_st = row
-                mb_val = float(mb_up or 0.0)
-                total_mb += mb_val
-                if is_banned:
-                    total_banned += 1
-
-                if is_banned:
-                    status_str = "Banned temporarily" if ban_end else "Banned permanently"
-                elif user in self.probed_users:
-                    status_str = self._describe_state(self.probed_users[user], strikes)
-                else:
-                    status_str = "Inactive" + self._describe_strikes(strikes)
-
-                records[user] = {
-                    "user": user,
-                    "status": status_str,
-                    "strikes": strikes or 0,
-                    "strikes_total": total_s or 0,
-                    "uploaded": f"{mb_val:1.1f} / {quota_mb} MB",
-                    "uploaded_raw_kb": int(mb_val * 1024),
-                    "ban_expiry": ban_end if is_banned and ban_end else "-",
-                    "unbans": unbans or 0,
-                    "last_activity": last_sdate or sdate or "-",
-                }
-
-            # Also display users currently being probed in this session
-            for user, st in self.probed_users.items():
-                if user not in records and st != "okay":
-                    records[user] = {
-                        "user": user,
-                        "status": self._describe_state(st),
-                        "strikes": 0,
-                        "strikes_total": 0,
-                        "uploaded": f"0.0 / {quota_mb} MB",
-                        "uploaded_raw_kb": 0,
-                        "ban_expiry": "-",
-                        "unbans": 0,
-                        "last_activity": "Active session",
-                    }
-
-            if self.stats_label:
-                filter_note = f" (filtered by '{self._filter_text}')" if self._filter_text else ""
-                self.stats_label.set_text(
-                    f"Tracked Leechers: {len(records)} | Currently Banned: {total_banned} | "
-                    f"Cumulative Upload: {total_mb:1.1f} MB{filter_note}"
-                )
+            self.banned_counter.set_text(f"{num_banned:,}")
+            self.banned_counter.get_parent().set_tooltip_text("Users banned by DELEECH, and leechers banned by hand")
 
             # 1. Capture currently selected user(s)
             selected_users = []
@@ -2435,37 +2612,26 @@ class Plugin(BasePlugin):
             filter_query = (self._filter_text or "").lower()
             visible_users = set()
             column_ids = [
-                "user", "status", "strikes", "strikes_total",
-                "uploaded", "ban_expiry", "unbans", "last_activity", "rudeness"
+                "user", "status", "reason", "strikes", "strikes_total",
+                "uploaded", "unbans", "last_activity", "rudeness"
             ]
             has_hidden = hasattr(self.treeview, "_column_ids") and "strikes_data" in self.treeview._column_ids
             if has_hidden:
-                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data", "rudeness_data"])
+                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data", "rudeness_data", "last_activity_data"])
 
             for user, data in records.items():
-                if filter_query and filter_query not in user.lower() and filter_query not in data["status"].lower():
+                if self._view not in ("all", data["group"]):
+                    continue
+
+                if filter_query and not any(filter_query in data[key].lower() for key in ("user", "status", "reason")):
                     continue
 
                 visible_users.add(user)
-                score, reaction = rudeness.get(user, (0, ""))
-                row_values = [
-                    str(data["user"]),
-                    str(data["status"]),
-                    str(data["strikes"]),
-                    str(data["strikes_total"]),
-                    str(data["uploaded"]),
-                    str(data["ban_expiry"]),
-                    str(data["unbans"]),
-                    str(data["last_activity"]),
-                    f"{score}/10 ({reaction})" if reaction else "-",
-                ]
+                row_values = [str(data[key]) for key in column_ids if not key.endswith("_data")]
                 if has_hidden:
                     row_values.extend([
-                        int(data.get("strikes", 0)),
-                        int(data.get("strikes_total", 0)),
-                        int(data.get("uploaded_raw_kb", 0)),
-                        int(data.get("unbans", 0)),
-                        int(score),
+                        data["strikes"], data["strikes_total"], int(data["megabytes"] * 1024),
+                        data["unbans"], data["score"], data["timestamp"]
                     ])
 
                 if user in self.treeview.iterators:
@@ -2487,6 +2653,9 @@ class Plugin(BasePlugin):
                         self.treeview.select_row(self.treeview.iterators[u], should_scroll=False)
                         break
 
+            # Users can be banned or unbanned while they are selected
+            self._update_unban_button()
+
         except Exception as e:
             self.log_debug("Error updating DELEECH UI: %s", e)
 
@@ -2495,14 +2664,58 @@ class Plugin(BasePlugin):
         self.settings["filter_text"] = self._filter_text
         self.refresh_ui()
 
-    def _on_refresh_clicked(self, button):
+    def _on_counter_clicked(self, _button, view):
+        self.view_combobox.set_selected_id(view)
+
+        if self._view != view:
+            # The callback is only called when the user selects an item
+            self._on_view_selected(self.view_combobox, view)
+
+    def _on_view_selected(self, _combobox, view):
+        self._view = view
         self.refresh_ui()
 
-    def _on_popup_menu(self, _menu, _widget):
+    def _on_configure_clicked(self, *_args):
+        self.window.application.on_preferences(page_id="plugins")
+
+    def _on_name_patterns_clicked(self, *_args):
+
+        from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+
+        suggestions = self._suggest_name_patterns()
+
+        if suggestions:
+            message = "Possible bot names. To ban them, add the pattern in the plugin settings:"
+        else:
+            message = "No username patterns to suggest, apart from those in the plugin settings."
+
+        MessageDialog(
+            parent=self.window, title="Name Patterns", message=message, selectable=True,
+            long_message="\n\n".join(map(self._describe_name_pattern, suggestions)) or None
+        ).present()
+
+    def _on_refresh_clicked(self, *_args):
+        self.refresh_ui()
+
+    def _get_selected_banned_users(self):
+
+        if not self.treeview:
+            return []
+
+        users = [self.treeview.get_row_value(iterator, "user") for iterator in self.treeview.get_selected_rows()]
+        return [user for user in users if self.core.network_filter.is_user_banned(user)]
+
+    def _update_unban_button(self, *_args):
+        if self.unban_button is not None:
+            self.unban_button.set_sensitive(bool(self._get_selected_banned_users()))
+
+    def _on_popup_menu(self, menu, _widget):
         self.popup_menu_users.clear()
 
         if not self.treeview:
             return
+
+        menu.actions["Unban"].set_enabled(bool(self._get_selected_banned_users()))
 
         selected_users = []
         for iterator in self.treeview.get_selected_rows():
@@ -2530,39 +2743,59 @@ class Plugin(BasePlugin):
         self.popup_menu_users.update_model()
         self.popup_menu_users.toggle_user_items()
 
+    def _confirm_for_users(self, title, question, users, callback):
+        """Calls the function with the users, after asking if there is more than one."""
+
+        if len(users) < 2:
+            if users:
+                callback(users)
+            return
+
+        from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+
+        def on_response(_dialog, response_id, _data):
+            if response_id == "ok":
+                callback(users)
+
+        MessageDialog(
+            parent=self.window, title=title, message=question % f"{len(users):,}",
+            buttons=[("cancel", "Cancel"), ("ok", title)], destructive_response_id="ok", callback=on_response
+        ).present()
+
     def _on_unban_clicked(self, *_args):
-        if not self.treeview:
-            return
-        selected = list(self.treeview.get_selected_rows())
-        if not selected:
-            return
-        for iterator in selected:
-            user = self.treeview.get_row_value(iterator, "user")
-            if user:
-                self.unstrike_leecher(user, lift_manual_ban=True)
+        # Other selected users keep their strikes
+        self._confirm_for_users("Unban", "Unban %s users?", self._get_selected_banned_users(), self._unban_users)
+
+    def _unban_users(self, users):
+
+        for user in users:
+            self.unstrike_leecher(user, lift_manual_ban=True)
+
         self.refresh_ui()
 
     def _on_reset_clicked(self, *_args):
         if not self.treeview:
             return
-        selected = list(self.treeview.get_selected_rows())
-        if not selected:
-            return
-        for iterator in selected:
-            user = self.treeview.get_row_value(iterator, "user")
-            if user:
-                self.csr.execute(
-                    "UPDATE strikes SET strikes=0, strikedate=NULL, mb_uploaded=0, last_state=NULL WHERE leecher=?",
-                    [user]
-                )
-                self.csr.execute("DELETE FROM rudeness WHERE user=?", [user])
-                self.conn.commit()
-                if user in self.probed_users:
-                    self.probed_users[user] = "okay"
-                self.log("%s: strikes reset via UI", user)
+
+        users = [self.treeview.get_row_value(iterator, "user") for iterator in self.treeview.get_selected_rows()]
+        self._confirm_for_users("Reset Strikes", "Reset the strikes of %s users?", users, self._reset_strikes)
+
+    def _reset_strikes(self, users):
+
+        for user in users:
+            self.csr.execute(
+                "UPDATE strikes SET strikes=0, strikedate=NULL, mb_uploaded=0, last_state=NULL WHERE leecher=?",
+                [user]
+            )
+            self.csr.execute("DELETE FROM rudeness WHERE user=?", [user])
+            self.conn.commit()
+            if user in self.probed_users:
+                self.probed_users[user] = "okay"
+            self.log("%s: strikes reset via UI", user)
+
         self.refresh_ui()
 
-    def _on_revert_backup_clicked(self, button):
+    def _on_revert_backup_clicked(self, *_args):
         latest = self._get_latest_backup()
         if not latest:
             self.log("No database backup files found in %s.", self.backup_dir)
@@ -2583,11 +2816,12 @@ class Plugin(BasePlugin):
                 destructive_response_id="revert",
                 callback=on_response
             )
-            dlg.show()
-        except Exception:
-            self.revert_to_latest_backup()
+            dlg.present()
+        except Exception as error:
+            # Never replace the database without asking
+            self.log("Could not ask for confirmation, database not reverted: %s", error)
 
-    def _on_browse_clicked(self, button):
+    def _on_browse_clicked(self, *_args):
         if not self.treeview:
             return
         selected = list(self.treeview.get_selected_rows())
