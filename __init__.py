@@ -165,7 +165,8 @@ class Plugin(BasePlugin):
                 "description": (
                     "Banned username patterns (one regex per line). "
                     "Matching users are immediately banned on first queue attempt, no warnings. "
-                    "Example: ^aurral_ matches any name starting with aurral_"
+                    "Example: ^aurral_ matches any name starting with aurral_. "
+                    "Upper and lower case matter, start a pattern with (?i) to ignore them."
                 ),
                 "type": "textview"
             },
@@ -695,7 +696,7 @@ class Plugin(BasePlugin):
             if not line:
                 continue
             try:
-                self._banned_patterns.append(re.compile(line, re.IGNORECASE))
+                self._banned_patterns.append(re.compile(line))
                 # self.log_debug("Loaded ban pattern: %s", line)
             except re.error as e:
                 self.log("Invalid regex pattern '%s': %s", (line, e))

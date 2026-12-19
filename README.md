@@ -211,6 +211,7 @@ The plugin defines the following user-facing settings:
 | `verified_cache_days` | `14` | Days to cache verified peers who meet share thresholds (0 to disable) |
 | `show_ui_tab` | `True` | Displays dedicated DELEECH Monitor tab in main window |
 | `debug_log` | `False` | Enables debug logging |
+| `banned_name_patterns` | `^LeecherNameHere` | Regular expressions, one per line. Users with a matching name are banned permanently as soon as they queue a file, without warning. Upper and lower case matter, start a pattern with `(?i)` to ignore them |
 | `rude_provider` | `Off` | AI service for the rud-o-meter |
 | `rude_trial_mode` | `True` | Only shows what the rud-o-meter would do |
 | `rude_show_from` | `4` | Score from which replies are shown in the monitor tab |
