@@ -69,6 +69,7 @@ class Plugin(BasePlugin):
     # Monitor: (label, ID)
     MONITOR_VIEWS = [("All", "all"), ("Active", "active"), ("Banned", "banned"), ("Inactive", "inactive")]
     MONITOR_LAYOUT = 3
+    REVERT_TIMEOUT = 5  # seconds
     HIDDEN_COLUMNS = {"strikes_total", "rudeness"}
 
     STATE_DESCRIPTIONS = {
@@ -536,27 +537,13 @@ class Plugin(BasePlugin):
                 self.log("Archived replaced database to: %s", rep_filename)
                 self._prune_backups(prefix="deleech_replaced_", max_count=10)
 
-            # 2. Close active connection and cursor
-            self._close_database()
+            # 2. Copy the backup into the open database. Replacing the file instead has no effect
+            #    while another program has the database open.
+            self._copy_backup_into_database(latest_backup)
 
-            # 3. Clean up active WAL and SHM files to ensure restored DB is clean
-            for ext in ("-wal", "-shm"):
-                wal_file = self.database_path + ext
-                if os.path.exists(wal_file):
-                    try:
-                        os.remove(wal_file)
-                    except Exception:
-                        pass
-
-            # 4. Copy latest backup over the active database file
-            import shutil
-            shutil.copy2(latest_backup, self.database_path)
-
-            # 5. Re-open connection and cursor
-            self._open_database()
-
-            # 6. Re-run dbinit, clear and rehydrate in-memory state
+            # 3. Re-run dbinit, clear and rehydrate in-memory state
             self.dbinit()
+            self._share_requests.clear()
             self.probed_users.clear()
             self._rehydrate_state()
             self.trigger_ui_refresh()
@@ -566,11 +553,30 @@ class Plugin(BasePlugin):
             return True, f"Reverted to {backup_name}"
         except Exception as e:
             self.log("Failed to revert database to backup: %s", e)
-            try:
-                self._open_database()
-            except Exception:
-                pass
+            self.trigger_ui_refresh()
             return False, str(e)
+
+    def _copy_backup_into_database(self, backup_path):
+        """Replaces the content of the database in a single transaction, so it stays as it is if something fails."""
+
+        deadline = time.monotonic() + self.REVERT_TIMEOUT
+
+        def check_time(status, _remaining, _total):
+            # Without this, SQLite would wait forever for another program to finish writing
+            if status != sqlite3.SQLITE_DONE and time.monotonic() > deadline:
+                raise TimeoutError("The database is in use by another program.")
+
+        backup_conn = sqlite3.connect(backup_path)
+        self.csr.close()
+
+        try:
+            if backup_conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("The backup is damaged.")
+
+            backup_conn.backup(self.conn, progress=check_time)
+        finally:
+            backup_conn.close()
+            self.csr = self.conn.cursor()
 
     def dbinit(self):
         self.log_debug("init db...")
@@ -1849,49 +1855,30 @@ class Plugin(BasePlugin):
     def _inject_configuration_backup_ui(self, dialog):
         try:
             from gi.repository import Gtk
+            from pynicotine.gtkgui.widgets.theme import add_css_class
+
             latest = self._get_latest_backup()
             latest_text = f"Latest startup backup: {os.path.basename(latest)}" if latest else "No database backups available."
 
-            group_box = dialog._generate_group_container("Database Backups")
+            heading = Gtk.Label(label="Database Backups", xalign=0, margin_top=12, visible=True)
+            add_css_class(heading, "heading")
 
             backup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, visible=True)
-            backup_row.set_hexpand(True)
-
             info_label = Gtk.Label(label=latest_text, xalign=0, hexpand=True, wrap=True, visible=True)
+            btn_revert = Gtk.Button(
+                label="Restore\u2026", valign=Gtk.Align.CENTER, sensitive=bool(latest), visible=True)
+
+            def on_finished(success, message):
+                # The dialog may have been closed or loaded again in the meantime
+                if backup_row.get_parent() is not None:
+                    info_label.set_text(f"{message}." if success else f"Restoring failed: {message}")
+
+            btn_revert.connect("clicked", lambda _button: self._ask_to_revert(dialog, on_finished))
+
             self._pack_widget(backup_row, info_label, expand=True, fill=True)
-
-            btn_revert = Gtk.Button(label="Revert to Latest Backup", visible=True)
-            btn_revert.set_sensitive(bool(latest))
-
-            def do_revert():
-                success, msg = self.revert_to_latest_backup()
-                if success:
-                    new_latest = self._get_latest_backup()
-                    active_info = os.path.basename(new_latest) if new_latest else "None"
-                    info_label.set_text(f"Database successfully reverted!\nActive backup restored: {active_info}")
-                    btn_revert.set_sensitive(bool(new_latest))
-                else:
-                    info_label.set_text(f"Revert failed: {msg}")
-
-            def on_revert_btn_clicked(_b):
-                try:
-                    from pynicotine.gtkgui.widgets.dialogs import MessageDialog
-                    dlg = MessageDialog(
-                        parent=dialog,
-                        title="Revert Database",
-                        message=f"Are you sure you want to revert to the latest database backup?\n({os.path.basename(latest)})\n\nThe current database will be archived before replacement.",
-                        buttons=[("cancel", "Cancel"), ("revert", "Revert")],
-                        destructive_response_id="revert",
-                        callback=lambda d, resp, data: do_revert() if resp == "revert" else None
-                    )
-                    dlg.present()
-                except Exception as error:
-                    # Never replace the database without asking
-                    info_label.set_text(f"Revert failed: {error}")
-
-            btn_revert.connect("clicked", on_revert_btn_clicked)
             self._pack_widget(backup_row, btn_revert)
-            self._pack_widget(group_box, backup_row)
+            self._pack_widget(dialog.primary_container, heading)
+            self._pack_widget(dialog.primary_container, backup_row)
         except Exception as e:
             self.log_debug("Failed to inject backup UI into PluginSettings: %s", e)
 
@@ -2796,30 +2783,40 @@ class Plugin(BasePlugin):
         self.refresh_ui()
 
     def _on_revert_backup_clicked(self, *_args):
+        self._ask_to_revert(self.window, self._show_revert_result)
+
+    def _show_revert_result(self, success, message):
+
+        from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+
+        MessageDialog(
+            parent=self.window, title="Database Restored" if success else "Restoring Failed", message=message
+        ).present()
+
+    def _ask_to_revert(self, parent, callback):
+        """Restores the latest backup after confirmation. Calls the function with the success and a message."""
+
         latest = self._get_latest_backup()
+
         if not latest:
-            self.log("No database backup files found in %s.", self.backup_dir)
+            callback(False, f"No backups found in {self.backup_dir}")
             return
 
-        latest_name = os.path.basename(latest)
-        try:
-            from pynicotine.gtkgui.widgets.dialogs import MessageDialog
-            def on_response(_dialog, response_id, _data):
-                if response_id == "revert":
-                    self.revert_to_latest_backup()
+        from pynicotine.gtkgui.widgets.dialogs import MessageDialog
 
-            dlg = MessageDialog(
-                parent=self.window,
-                title="Revert Database",
-                message=f"Are you sure you want to revert to the latest database backup?\n({latest_name})\n\nThe current database will be archived before replacement.",
-                buttons=[("cancel", "Cancel"), ("revert", "Revert")],
-                destructive_response_id="revert",
-                callback=on_response
-            )
-            dlg.present()
-        except Exception as error:
-            # Never replace the database without asking
-            self.log("Could not ask for confirmation, database not reverted: %s", error)
+        def on_response(_dialog, response_id, _data):
+            if response_id == "revert":
+                callback(*self.revert_to_latest_backup())
+
+        MessageDialog(
+            parent=parent,
+            title="Restore Latest Backup",
+            message=f"Restore {os.path.basename(latest)}?\n\nAll changes since then are lost. "
+                    "The current database is archived first.",
+            buttons=[("cancel", "Cancel"), ("revert", "Restore")],
+            destructive_response_id="revert",
+            callback=on_response
+        ).present()
 
     def _on_browse_clicked(self, *_args):
         if not self.treeview:

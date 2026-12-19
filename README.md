@@ -344,14 +344,15 @@ DELEECH stores its SQLite database (`deleech.db`) directly in the plugin directo
 
 ### Database Backups & Revert System
 
-DELEECH manages safety backups in the `deleech_backups/` subfolder inside the Nicotine+ data directory:
+DELEECH manages safety backups in the `backups/` subfolder of the plugin folder:
 
 1. **Startup Backups**:
    - Every time Nicotine+ starts with DELEECH enabled, an atomic snapshot is taken: `deleech_backup_YYYY-MM-DD_HH-MM-SS.db` in `plugins/DELEECH/backups/`.
    - DELEECH automatically prunes older startup backups, keeping at most **10** backups.
 2. **Reverting to Latest Backup**:
-   - **In Configuration**: Navigate to **Preferences → Plugins → DELEECH → Settings**. A dedicated **Database Backups** section displays the latest backup timestamp and provides a **Revert to Latest Backup** button.
+   - **In Configuration**: Navigate to **Preferences → Plugins → DELEECH → Settings**. A dedicated **Database Backups** section at the end of the settings shows the latest backup and provides a **Restore…** button.
    - **In Monitor Tab**: Choose **Tools → Restore Latest Backup**.
+   - Both ask for confirmation. If another program is writing to the database, restoring fails after a few seconds and the database stays as it is.
 3. **Replaced Database Archival**:
    - When a revert is initiated, the currently active database is archived before being overwritten: `deleech_replaced_YYYY-MM-DD_HH-MM-SS.db`.
    - DELEECH automatically prunes older replacement archives, keeping at most **10** replaced database files.
