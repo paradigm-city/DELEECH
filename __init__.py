@@ -5,17 +5,46 @@
 # Filename: __init__.py
 # Author: paradigm_city
 # Description: DELEECH plugin for nicotine+
-# Version: 0.7
-# Schema version: 3
+# Version: 0.8
+# Schema version: 5
 
 from pynicotine.pluginsystem import BasePlugin
 from pynicotine.config import config
 from datetime import datetime, timedelta
 import sqlite3
 import os
+import shutil
 import re
+import threading
+import time
+
+import deleech_patterns as name_patterns
+import deleech_rudometer as rudometer
+
+class ShareRequest:
+    """A request for the share list of a user that hasn't been answered yet."""
+
+    FAILED = "failed"       # The user had no chance to answer
+    IGNORED = "ignored"     # The user received the request, but didn't answer in time
+
+    def __init__(self, server_counts=None):
+        self.server_counts = server_counts
+        self.has_upload_started = False
+        self.progress_at = None
+        self.outcome = None
+
 
 class Plugin(BasePlugin):
+
+    SHARE_REPLY_MINUTES = 5         # time for users to send their share list
+    SHARE_PROGRESS_SECONDS = 60     # keep waiting if a part of the list has arrived this recently
+
+    # Rud-o-meter limits
+    RUDE_COLLECT_SECONDS = 10       # wait for further lines, and rate them together
+    RUDE_REPLY_DAYS = 14            # only rate replies this long after the last warning
+    RUDE_MAX_LINES = 20             # per rating
+    RUDE_MAX_DAILY_PER_USER = 10    # ratings cost money, don't let users run up the bill
+    RUDE_MAX_DAILY = 100
 
     PLACEHOLDERS = {
         "%files%": "num_files",
@@ -34,6 +63,17 @@ class Plugin(BasePlugin):
         (500, 50),    # 10:1 round profile
         (250, 25),    # 10:1 round profile
         (100, 10),    # 10:1 minimal fake share profile
+        (50, 10),     # Bots with random names of 12 capitals and digits
+    }
+
+    STATE_DESCRIPTIONS = {
+        "requesting_stats": "Checking",
+        "requesting_shares": "Checking share list",
+        "pending_leecher": "Leecher, warning at next upload",
+        "check_before_ban": "Final check before ban",
+        "pending_ban": "Ban at next upload",
+        "leecher_exceeded_quota": "Quota exceeded",
+        "okay": "Okay"
     }
 
     def __init__(self, *args, **kwargs):
@@ -56,10 +96,27 @@ class Plugin(BasePlugin):
             "ban_progression": "fibonacci",
             "sort_column": "strikes",
             "sort_order": "descending",
+            "filter_text": "",
+            "verified_cache_days": 14,
+            "ui_refresh_interval": 30,
             "show_ui_tab": True,
             "debug_log": False,
-            "schema_version": 1,
-            "banned_name_patterns": "^LeecherNameHere"
+            "schema_version": 5,
+            "logged_name_patterns": [],
+            "banned_name_patterns": "^LeecherNameHere",
+            "rude_provider": rudometer.PROVIDER_OFF,
+            "rude_trial_mode": True,
+            "rude_show_from": 4,
+            "rude_strike_from": 4,
+            "rude_temp_ban_from": 6,
+            "rude_ban_from": 7,
+            "rude_claude_api_key": "",
+            "rude_claude_model": rudometer.DEFAULT_CLAUDE_MODEL,
+            "rude_chatgpt_model": "",
+            "rude_openrouter_model": "anthropic/claude-haiku-5.5",
+            "rude_other_url": "",
+            "rude_other_api_key": "",
+            "rude_other_model": ""
         }
 
         self.metasettings = {
@@ -117,6 +174,14 @@ class Plugin(BasePlugin):
                 "type": "dropdown",
                 "options": ["fibonacci", "exponential"]
             },
+            "verified_cache_days": {
+                "description": "Days to cache verified peers who meet share requirements (0 to disable):",
+                "type": "int", "minimum": 0, "maximum": 365, "stepsize": 1
+            },
+            "ui_refresh_interval": {
+                "description": "Monitor tab auto-refresh interval (seconds):",
+                "type": "int", "minimum": 5, "maximum": 3600, "stepsize": 5
+            },
             "show_ui_tab": {
                 "description": "Show DELEECH monitor tab in main window",
                 "type": "bool"
@@ -129,9 +194,79 @@ class Plugin(BasePlugin):
                 "description": (
                     "Banned username patterns (one regex per line). "
                     "Matching users are immediately banned on first queue attempt, no warnings. "
-                    "Example: ^aurral_ matches any name starting with aurral_"
+                    "Example: ^aurral_ matches any name starting with aurral_. "
+                    "Upper and lower case matter, start a pattern with (?i) to ignore them."
                 ),
                 "type": "textview"
+            },
+            "rude_provider": {
+                "description": (
+                    "Rud-o-meter: AI service that rates how rude replies to warnings are. "
+                    "The text of these replies is sent to the selected service, without usernames:"
+                ),
+                "type": "dropdown",
+                "options": rudometer.PROVIDERS
+            },
+            "rude_trial_mode": {
+                "description": "Rud-o-meter: trial mode, only show what would happen instead of adding strikes and banning",
+                "type": "bool"
+            },
+            "rude_show_from": {
+                "description": "Rud-o-meter: show in monitor tab from score (0 = friendly, 10 = threats or hate):",
+                "type": "int", "minimum": 1, "maximum": 10
+            },
+            "rude_strike_from": {
+                "description": "Rud-o-meter: add an extra strike from score (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_temp_ban_from": {
+                "description": "Rud-o-meter: ban temporarily from score, unless already banned (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_ban_from": {
+                "description": "Rud-o-meter: ban permanently from score (11 = never):",
+                "type": "int", "minimum": 1, "maximum": 11
+            },
+            "rude_claude_api_key": {
+                "description": "Claude: API key (empty = use the ANTHROPIC_API_KEY environment variable):",
+                "type": "string"
+            },
+            "rude_claude_model": {
+                "description": "Claude: model:",
+                "type": "dropdown",
+                "options": rudometer.CLAUDE_MODELS
+            },
+            "rude_chatgpt_model": {
+                "description": "ChatGPT: model (empty = first one available for your plan):",
+                "type": "string"
+            },
+            "rude_openrouter_model": {
+                "description": "OpenRouter: model, see https://openrouter.ai/models:",
+                "type": "string"
+            },
+            "rude_other_url": {
+                "description": "Other web service: address of its OpenAI compatible API:",
+                "type": "string"
+            },
+            "rude_other_api_key": {
+                "description": "Other web service: API key:",
+                "type": "string"
+            },
+            "rude_other_model": {
+                "description": "Other web service: model:",
+                "type": "string"
+            }
+        }
+
+        self.commands = {
+            "rudometer": {
+                "callback": self.rudometer_command,
+                "description": "Test the DELEECH rud-o-meter with a text, without consequences for anyone",
+                "parameters": ["<text>"]
+            },
+            "namepatterns": {
+                "callback": self.name_patterns_command,
+                "description": "Suggest DELEECH username patterns for bots, based on the leechers found so far"
             }
         }
 
@@ -141,41 +276,304 @@ class Plugin(BasePlugin):
         # UI Transparency state
         self.ui_page = None
         self.treeview = None
+        self.popup_menu = None
+        self.popup_menu_users = None
         self.stats_label = None
         self.filter_entry = None
         self._filter_text = ""
         self.window = None
+        self._refresh_timeout_id = None
+
+        # Unanswered share requests by user
+        self._share_requests = {}
+        self._share_events = (
+            ("peer-connection-error", self._on_peer_connection_lost),
+            ("peer-connection-closed", self._on_peer_connection_lost),
+            ("shared-file-list-progress", self._on_share_list_progress)
+        )
+
+        # Rud-o-meter state
+        self._is_unloaded = False
+        self._warned_users = set()
+        self._rude_lines = {}
+        self._rude_calls = []
+        self._rude_paused_until = 0
 
         config_folder_path, data_folder_path = config.get_user_folders()
 
-        # database
-        database_path = os.path.join(data_folder_path, "deleech.db")
-        self.conn = sqlite3.connect(database_path)
-        self.csr = self.conn.cursor()
+        # database and backups
+        self.config_folder_path = config_folder_path
+        self.data_folder_path = data_folder_path
+
+        # Kept out of the plugin folder, which might get shared or published
+        self.rude_accounts = {
+            rudometer.PROVIDER_CHATGPT:
+                rudometer.ChatGPTAccount(os.path.join(data_folder_path, "deleech_chatgpt.json")),
+            rudometer.PROVIDER_OPENROUTER:
+                rudometer.OpenRouterAccount(os.path.join(data_folder_path, "deleech_openrouter.json"))
+        }
+
+        self.database_path = os.path.join(data_folder_path, "deleech.db")
+        self.backup_dir = os.path.join(data_folder_path, "deleech_backups")
+        self.plugin_dir = os.path.dirname(os.path.abspath(__file__))
+        self.database_path = os.path.join(self.plugin_dir, "deleech.db")
+        self.backup_dir = os.path.join(self.plugin_dir, "backups")
+        # Graceful fallback to legacy data_folder_path if not found in plugin_dir
+        if not os.path.exists(self.database_path):
+            legacy_db = os.path.join(data_folder_path, "deleech.db")
+            if os.path.exists(legacy_db):
+                self.database_path = legacy_db
+
+        # Migrate database from legacy location if present on startup
+        self._migrate_legacy_database_location()
+
+        self._startup_backup_done = False
+        self._open_database()
 
     def __del__(self):
-        self._teardown_ui()
-        try:
-            self.csr.close()
-        except Exception:
-            pass
-        try:
-            self.conn.close()
-        except Exception:
-            pass
+        # Leave the UI alone: this may run long after unloading, when it belongs to a new instance of the plugin
+        self._close_database()
+
+    def _open_database(self):
+        # Autocommit: otherwise each write keeps the database locked until the next commit, even if it changed nothing
+        self.conn = sqlite3.connect(self.database_path, isolation_level=None)
+        self.csr = self.conn.cursor()
+
+    def _close_database(self):
+        for name in ("csr", "conn"):
+            try:
+                getattr(self, name).close()
+            except Exception:
+                pass
 
     def init(self):
+        self._hook_plugin_settings_dialog()
         if self.settings.get("show_ui_tab", True):
             self._init_ui()
 
     def disable(self):
-        self._teardown_ui()
+        self._is_unloaded = True
+        try:
+            self._disconnect_share_events()
+            for account in self.rude_accounts.values():
+                account.cancel_sign_in()
+            self._stop_periodic_refresh()
+            self._unhook_plugin_settings_dialog()
+            self._teardown_ui()
+        finally:
+            # Don't wait for __del__, something may still refer to the plugin after it is unloaded
+            self._close_database()
 
     def unloaded_notification(self):
+        self._stop_periodic_refresh()
+        self._unhook_plugin_settings_dialog()
         self._teardown_ui()
+
+    def _migrate_legacy_database_location(self):
+        """Checks if a database file exists in the legacy data folder and moves it to plugin_dir."""
+        try:
+            legacy_db = os.path.join(self.data_folder_path, "deleech.db")
+            if (
+                os.path.abspath(legacy_db) != os.path.abspath(self.database_path)
+                and os.path.exists(legacy_db)
+            ):
+                target_exists = os.path.exists(self.database_path)
+                target_size = os.path.getsize(self.database_path) if target_exists else 0
+
+                if not target_exists or target_size == 0:
+                    # Move legacy database to the new plugin directory location
+                    try:
+                        shutil.move(legacy_db, self.database_path)
+                        self.log("Migrated database file from %s to %s", (legacy_db, self.database_path))
+                        for ext in ("-wal", "-shm"):
+                            legacy_wal = legacy_db + ext
+                            if os.path.exists(legacy_wal):
+                                try:
+                                    shutil.move(legacy_wal, self.database_path + ext)
+                                except Exception as e:
+                                    self.log_debug("Failed to move legacy WAL file %s: %s", (legacy_wal, e))
+                    except Exception as e:
+                        self.log_debug("Failed to move legacy database file to %s: %s", (self.database_path, e))
+                else:
+                    # Target database already exists and is non-empty. Archive legacy database into backups/
+                    os.makedirs(self.backup_dir, exist_ok=True)
+                    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                    archived_legacy = os.path.join(self.backup_dir, f"deleech_legacy_{timestamp}.db")
+                    try:
+                        shutil.move(legacy_db, archived_legacy)
+                        self.log(
+                            "Legacy database found at %s. Archived to %s (active database already present at %s).",
+                            (legacy_db, archived_legacy, self.database_path)
+                        )
+                        for ext in ("-wal", "-shm"):
+                            legacy_wal = legacy_db + ext
+                            if os.path.exists(legacy_wal):
+                                try:
+                                    os.remove(legacy_wal)
+                                except Exception:
+                                    pass
+                    except Exception as e:
+                        self.log_debug("Failed to archive legacy database file %s: %s", (legacy_db, e))
+
+            # Check for legacy backup directory: data_folder_path/deleech_backups
+            legacy_backup_dir = os.path.join(self.data_folder_path, "deleech_backups")
+            if (
+                os.path.abspath(legacy_backup_dir) != os.path.abspath(self.backup_dir)
+                and os.path.exists(legacy_backup_dir)
+                and os.path.isdir(legacy_backup_dir)
+            ):
+                os.makedirs(self.backup_dir, exist_ok=True)
+                for fname in os.listdir(legacy_backup_dir):
+                    src_file = os.path.join(legacy_backup_dir, fname)
+                    dst_file = os.path.join(self.backup_dir, fname)
+                    if not os.path.exists(dst_file):
+                        try:
+                            shutil.move(src_file, dst_file)
+                        except Exception as e:
+                            self.log_debug("Failed to move legacy backup %s: %s", (src_file, e))
+                    else:
+                        try:
+                            os.remove(src_file)
+                        except Exception:
+                            pass
+                try:
+                    if not os.listdir(legacy_backup_dir):
+                        os.rmdir(legacy_backup_dir)
+                        self.log("Removed empty legacy backup directory: %s", legacy_backup_dir)
+                except Exception as e:
+                    self.log_debug("Failed to remove legacy backup directory %s: %s", (legacy_backup_dir, e))
+        except Exception as e:
+            self.log_debug("Error during legacy database migration check: %s", e)
+
+    def _create_startup_backup(self):
+        """Creates a timestamped backup of deleech.db at startup, keeping at most 10."""
+        try:
+            if not os.path.exists(self.database_path) or os.path.getsize(self.database_path) == 0:
+                return
+
+            os.makedirs(self.backup_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            backup_filename = f"deleech_backup_{timestamp}.db"
+            backup_filepath = os.path.join(self.backup_dir, backup_filename)
+
+            bck_conn = sqlite3.connect(backup_filepath)
+            try:
+                self.conn.backup(bck_conn)
+            finally:
+                bck_conn.close()
+
+            self.log("Created startup backup of database: %s", backup_filename)
+            self._prune_backups(prefix="deleech_backup_", max_count=10)
+        except Exception as e:
+            self.log_debug("Failed to create database startup backup: %s", e)
+
+    def _prune_backups(self, prefix, max_count=10):
+        """Prunes backup files starting with prefix to ensure at most max_count files remain."""
+        try:
+            if not os.path.exists(self.backup_dir):
+                return
+            matched = []
+            for fname in os.listdir(self.backup_dir):
+                if fname.startswith(prefix) and fname.endswith(".db"):
+                    fpath = os.path.join(self.backup_dir, fname)
+                    matched.append((fname, os.path.getmtime(fpath), fpath))
+            matched.sort(key=lambda x: (x[0], x[1]))  # Oldest first
+            while len(matched) > max_count:
+                oldest_fname, _, oldest_path = matched.pop(0)
+                try:
+                    os.remove(oldest_path)
+                    self.log_debug("Pruned old backup file: %s", oldest_fname)
+                except Exception as e:
+                    self.log_debug("Failed to remove old backup %s: %s", (oldest_path, e))
+        except Exception as e:
+            self.log_debug("Error pruning backups with prefix %s: %s", (prefix, e))
+
+    def _get_latest_backup(self):
+        """Returns the absolute path to the latest startup backup file, or None."""
+        if not os.path.exists(self.backup_dir):
+            return None
+        backups = []
+        for fname in os.listdir(self.backup_dir):
+            if fname.startswith("deleech_backup_") and fname.endswith(".db"):
+                fpath = os.path.join(self.backup_dir, fname)
+                backups.append((fname, os.path.getmtime(fpath), fpath))
+        if not backups:
+            return None
+        backups.sort(key=lambda x: (x[0], x[1]), reverse=True)  # Newest first
+        return backups[0][2]
+
+    def revert_to_latest_backup(self):
+        """Reverts deleech.db to the latest startup backup file, archiving the current database as deleech_replaced_<timestamp>.db (max 10)."""
+        latest_backup = self._get_latest_backup()
+        if not latest_backup or not os.path.exists(latest_backup):
+            self.log("Cannot revert: no backup file found in %s.", self.backup_dir)
+            return False, "No backup files found."
+
+        try:
+            # 1. Archive current database with replacement timestamp
+            if os.path.exists(self.database_path) and os.path.getsize(self.database_path) > 0:
+                rep_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                rep_filename = f"deleech_replaced_{rep_timestamp}.db"
+                rep_filepath = os.path.join(self.backup_dir, rep_filename)
+
+                rep_conn = sqlite3.connect(rep_filepath)
+                try:
+                    self.conn.backup(rep_conn)
+                finally:
+                    rep_conn.close()
+
+                self.log("Archived replaced database to: %s", rep_filename)
+                self._prune_backups(prefix="deleech_replaced_", max_count=10)
+
+            # 2. Close active connection and cursor
+            self._close_database()
+
+            # 3. Clean up active WAL and SHM files to ensure restored DB is clean
+            for ext in ("-wal", "-shm"):
+                wal_file = self.database_path + ext
+                if os.path.exists(wal_file):
+                    try:
+                        os.remove(wal_file)
+                    except Exception:
+                        pass
+
+            # 4. Copy latest backup over the active database file
+            import shutil
+            shutil.copy2(latest_backup, self.database_path)
+
+            # 5. Re-open connection and cursor
+            self._open_database()
+
+            # 6. Re-run dbinit, clear and rehydrate in-memory state
+            self.dbinit()
+            self.probed_users.clear()
+            self._rehydrate_state()
+            self.trigger_ui_refresh()
+
+            backup_name = os.path.basename(latest_backup)
+            self.log("Successfully reverted database to latest backup: %s", backup_name)
+            return True, f"Reverted to {backup_name}"
+        except Exception as e:
+            self.log("Failed to revert database to backup: %s", e)
+            try:
+                self._open_database()
+            except Exception:
+                pass
+            return False, str(e)
 
     def dbinit(self):
         self.log_debug("init db...")
+        try:
+            self.csr.execute("PRAGMA journal_mode=WAL;")
+            self.csr.execute("PRAGMA synchronous=NORMAL;")
+        except Exception as e:
+            self.log_debug("Failed to set PRAGMA journal_mode/synchronous: %s", e)
+
+        # Create startup backup once per session before executing schema migrations
+        if not getattr(self, "_startup_backup_done", False):
+            self._create_startup_backup()
+            self._startup_backup_done = True
+
         sql = "CREATE TABLE IF NOT EXISTS strikes(" \
               "leecher TEXT NOT NULL UNIQUE, " \
               "strikes INTEGER, " \
@@ -190,8 +588,28 @@ class Plugin(BasePlugin):
         self.csr.execute(sql)
         self.conn.commit()
 
+        # Check in-database user_version
+        try:
+            self.csr.execute("PRAGMA user_version;")
+            db_version = self.csr.fetchone()[0]
+        except Exception:
+            db_version = 0
+
+        # Never trust the stored version alone: databases created by earlier releases may have been
+        # stamped with a version whose migrations never ran. All migrations below are idempotent.
+        self.csr.execute("PRAGMA table_info(strikes);")
+        strikes_columns = {row[1] for row in self.csr.fetchall()}
+        if not {"mb_uploaded", "last_state"} <= strikes_columns:
+            db_version = min(db_version, 1)
+        self.csr.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_peers'")
+        if self.csr.fetchone() is None:
+            db_version = min(db_version, 3)
+        self.csr.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rudeness'")
+        if self.csr.fetchone() is None:
+            db_version = min(db_version, 4)
+
         # maintain database schema
-        if self.settings["schema_version"] < 2:
+        if db_version < 2:
             self.log_debug("update schema to version 2")
             for sql in (
                 "alter table strikes add column mb_uploaded real default 0",
@@ -202,12 +620,84 @@ class Plugin(BasePlugin):
                     self.conn.commit()
                 except sqlite3.OperationalError:
                     pass  # column already exists, ignore
-            self.settings["schema_version"] = 2
+            db_version = 2
 
-        if self.settings["schema_version"] < 3:
+        if db_version < 3:
             self.log_debug("update schema to version 3")
             # no changes to schema
-            self.settings["schema_version"] = 3
+            db_version = 3
+
+        if db_version < 4:
+            self.log_debug("update schema to version 4")
+            self.csr.execute(
+                "CREATE TABLE IF NOT EXISTS verified_peers("
+                "user TEXT NOT NULL UNIQUE, "
+                "num_files INTEGER, "
+                "num_folders INTEGER, "
+                "shared_size_mb REAL, "
+                "verified_at DATETIME"
+                ")"
+            )
+            self.csr.execute("CREATE INDEX IF NOT EXISTS idx_strikes_leecher ON strikes(leecher);")
+            self.csr.execute("CREATE INDEX IF NOT EXISTS idx_verified_user ON verified_peers(user);")
+            self.conn.commit()
+            db_version = 4
+
+        if db_version < 5:
+            self.log_debug("update schema to version 5")
+            self.csr.execute(
+                "CREATE TABLE IF NOT EXISTS rudeness("
+                "id INTEGER PRIMARY KEY, "
+                "user TEXT NOT NULL, "
+                "rated_at DATETIME, "
+                "score INTEGER, "
+                "reason TEXT, "
+                "reaction TEXT"
+                ")"
+            )
+            self.csr.execute("CREATE INDEX IF NOT EXISTS idx_rudeness_user ON rudeness(user);")
+            self.conn.commit()
+            db_version = 5
+
+        try:
+            self.csr.execute(f"PRAGMA user_version = {db_version};")
+            self.conn.commit()
+        except Exception as e:
+            self.log_debug("Failed to set PRAGMA user_version: %s", e)
+
+        self.settings["schema_version"] = db_version
+
+        # Clean up stale entries older than 90 days from verified_peers and rudeness
+        try:
+            self.csr.execute("DELETE FROM verified_peers WHERE date(verified_at) < date('now', '-90 days')")
+            self.csr.execute("DELETE FROM rudeness WHERE date(rated_at) < date('now', '-90 days')")
+            self.conn.commit()
+        except Exception:
+            pass
+
+    def _rehydrate_state(self):
+        """Rehydrates the in-memory surveillance state machine (self.probed_users) from SQLite on startup."""
+        try:
+            self.csr.execute(
+                "SELECT leecher, last_state, strikes, is_banned FROM strikes "
+                "WHERE (is_banned = 1 OR strikes > 0 OR last_state IS NOT NULL) "
+                "AND date(COALESCE(laststrikedate, strikedate, 'now')) >= date('now', '-90 days')"
+            )
+            rows = self.csr.fetchall()
+            rehydrated_count = 0
+            for leecher, last_state, strikes, is_banned in rows:
+                if is_banned:
+                    continue
+                if last_state:
+                    self.probed_users[leecher] = last_state
+                    rehydrated_count += 1
+                elif strikes and strikes > 0:
+                    self.probed_users[leecher] = "processed_leecher01"
+                    rehydrated_count += 1
+
+            self.log_debug("Rehydrated %d active leecher state(s) from database.", rehydrated_count)
+        except Exception as e:
+            self.log_debug("Failed to rehydrate state machine from database: %s", e)
 
     def log_debug(self, msg, msg_args=None):
         if self.settings["debug_log"]:
@@ -231,10 +721,71 @@ class Plugin(BasePlugin):
                      self.settings["auto_ban_after"])
 
         self.dbinit()
+        self._rehydrate_state()
         self._compile_banned_patterns()
+        self._hook_plugin_settings_dialog()
 
         if self.settings.get("show_ui_tab", True):
             self._init_ui()
+
+        self._start_periodic_refresh()
+        self._connect_share_events()
+        self._log_name_patterns()
+
+        from pynicotine.events import events
+        events.schedule(delay=24 * 3600, callback=self._log_name_patterns, repeat=True)
+
+    def _suggest_name_patterns(self):
+        """Looks for types of names that are common among leechers, but not among users who share enough."""
+
+        recent = (datetime.now() - timedelta(days=name_patterns.RECENT_DAYS)).strftime("%Y-%m-%d")
+
+        # One strike and no further downloads: most likely took a single file
+        self.csr.execute("SELECT leecher, COALESCE(laststrikedate, '') >= ?, "
+                         "COALESCE(strikes_total, 0) = 1 AND COALESCE(mb_uploaded, 0) = 0 "
+                         "FROM strikes WHERE strikes_total > 0", [recent])
+        leechers = [name_patterns.Leecher(*row) for row in self.csr.fetchall()]
+
+        # Users accepted with numbers that are known to be fake don't count as sharers
+        self.csr.execute("SELECT user, num_files, num_folders FROM verified_peers")
+        sharers = {user for user, *counts in self.csr.fetchall() if tuple(counts) not in self.SUSPICIOUS_PATTERNS}
+        sharers.update(self.core.buddies.users)
+
+        return name_patterns.suggest_patterns(leechers, sharers, self._banned_patterns)
+
+    @staticmethod
+    def _describe_name_pattern(suggestion):
+        return (f"{suggestion.pattern} matches {suggestion.num_leechers} leechers "
+                f"({suggestion.num_one_file} of them took only one file) and {suggestion.num_sharers} sharing users, "
+                f"for example {', '.join(suggestion.examples)}")
+
+    def _log_name_patterns(self):
+        """Logs new suggestions, each of them only once."""
+
+        if self._is_unloaded:
+            return
+
+        try:
+            for suggestion in self._suggest_name_patterns():
+                if suggestion.pattern not in self.settings["logged_name_patterns"]:
+                    self.settings["logged_name_patterns"].append(suggestion.pattern)
+                    self.log("Possible bot names found: %s. To ban them, add the pattern in the plugin settings.",
+                             self._describe_name_pattern(suggestion))
+        except Exception as e:
+            self.log("Failed to look for username patterns: %s", e)
+
+    def name_patterns_command(self, _args, **_unused):
+
+        suggestions = self._suggest_name_patterns()
+
+        if not suggestions:
+            self.output("No username patterns to suggest, apart from those in the DELEECH plugin settings.")
+            return
+
+        self.output("Possible bot names. To ban them, add the pattern in the DELEECH plugin settings:")
+
+        for suggestion in suggestions:
+            self.output(self._describe_name_pattern(suggestion))
 
     def _compile_banned_patterns(self):
         self._banned_patterns = []
@@ -244,8 +795,8 @@ class Plugin(BasePlugin):
             if not line:
                 continue
             try:
-                self._banned_patterns.append(re.compile(line, re.IGNORECASE))
-                self.log_debug("Loaded ban pattern: %s", line)
+                self._banned_patterns.append(re.compile(line))
+                # self.log_debug("Loaded ban pattern: %s", line)
             except re.error as e:
                 self.log("Invalid regex pattern '%s': %s", (line, e))
         self.log("Loaded %d banned name pattern(s).", len(self._banned_patterns))
@@ -262,6 +813,9 @@ class Plugin(BasePlugin):
     def settings_changed_notification(self, before, after):
         if before.get("banned_name_patterns") != after.get("banned_name_patterns"):
             self._compile_banned_patterns()
+
+        if any(before.get(key) != value for key, value in after.items() if key.startswith("rude_")):
+            self._rude_paused_until = 0
 
         if before.get("show_ui_tab") != after.get("show_ui_tab"):
             if after.get("show_ui_tab"):
@@ -294,7 +848,7 @@ class Plugin(BasePlugin):
         if shared_size > 0:
             min_mb = self.settings.get("min_shared_mb", 0)
             if min_mb > 0 and (shared_size / (1024 * 1024)) < min_mb:
-                self.log_debug("%s: suspect, total shared volume too small (%1.1f MB < %d MB)",
+                self.log_debug("%s: suspicious, total shared volume too small (%1.1f MB < %d MB)",
                                (user, shared_size / (1024 * 1024), min_mb))
                 return True
 
@@ -302,7 +856,7 @@ class Plugin(BasePlugin):
             if min_avg_kb > 0 and files > 0:
                 avg_kb = (shared_size / files) / 1024
                 if avg_kb < min_avg_kb:
-                    self.log_debug("%s: suspect, average file size too small (%1.1f KB < %d KB)",
+                    self.log_debug("%s: suspicious, average file size too small (%1.1f KB < %d KB)",
                                    (user, avg_kb, min_avg_kb))
                     return True
 
@@ -311,19 +865,19 @@ class Plugin(BasePlugin):
         if source == "server":
             # Match against curated suspicious patterns (e.g., 1000/50, 2000/100, 500/25, 100/50)
             if (num_files, num_folders) in self.SUSPICIOUS_PATTERNS:
-                self.log_debug("%s: matches known suspicious pattern (%d files, %d folders)",
+                self.log_debug("%s: suspicious, numbers typical for bots (%d files in %d folders)",
                                (user, num_files, num_folders))
                 return True
 
             # More folders than files when folders > 5 indicates empty/dummy directories
             if folders > 5 and files < folders:
-                self.log_debug("%s: suspect ratio, more folders than files (%d files in %d folders)",
+                self.log_debug("%s: suspicious, more folders than files (%d files in %d folders)",
                                (user, files, folders))
                 return True
 
             # Flat single-folder dump anomaly
             if ratio > 2000:
-                self.log_debug("%s: suspect ratio, dense single-folder dump (> 2000 files/folder)", user)
+                self.log_debug("%s: suspicious, more than 2000 files per folder", user)
                 return True
 
         return False
@@ -347,6 +901,9 @@ class Plugin(BasePlugin):
         return self._fibonacci(int(bans))
 
     def check_user(self, user, num_files, num_folders, shared_size=0, source="server"):
+        if source == "peer":
+            self._share_requests.pop(user, None)
+
         if user not in self.probed_users:
             # We are not watching this user
             return
@@ -399,7 +956,6 @@ class Plugin(BasePlugin):
             if is_suspect:
                 is_user_accepted = False
                 force_user_check = True
-                self.log_debug("%s: suspect server stats, requesting peer shares to verify", user)
             else:
                 is_user_accepted = (meets_counts and meets_size)
                 force_user_check = False
@@ -409,56 +965,193 @@ class Plugin(BasePlugin):
             force_user_check = False
 
         if is_user_accepted or user in self.core.buddies.users:
-            self.probed_users[user] = "okay"
-            self.unstrike_leecher(user)
-
             if is_user_accepted:
-                self.log_debug("%s: okay, sharing %s files in %s folders (%s).",
-                               (user, num_files, num_folders, source))
+                self._accept_user(user, num_files, num_folders, shared_size, source)
             else:
+                self.probed_users[user] = "okay"
+                self.unstrike_leecher(user)
                 self.log_debug("%s: buddy is sharing %s files in %s folders. Not complaining.",
                                (user, num_files, num_folders))
             self.trigger_ui_refresh()
             return
         else:
             # user was not accepted or buddy - check if a ban is pending
-            self.log_debug("%s: NOT okay, sharing %s files in %s folders (%s).",
-                           (user, num_files, num_folders, source))
             if self.probed_users[user] == "check_before_ban":
-                self.log_debug("%s: arming a pending ban", user)
+                self.log_debug("%s: still not sharing enough (%s files in %s folders), ban at next upload",
+                               (user, num_files, num_folders))
                 self.probed_users[user] = "pending_ban"
+                try:
+                    self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["pending_ban", user])
+                    self.conn.commit()
+                except Exception:
+                    pass
                 self.trigger_ui_refresh()
                 return
 
         if not (self.probed_users[user].startswith("requesting") or self.probed_users[user] == "check_before_ban"):
             # We already dealt with the user this session
+            self.log_debug("%s: already known as leecher, no change (%s)",
+                           (user, self._describe_state(self.probed_users[user])))
             return
 
-        self.csr.execute("SELECT count(*) FROM strikes where leecher=?", [user])
-        rows = self.csr.fetchall()
-        if rows[0][0] > 0:
-            # We already messaged the user in a previous session
-            self.probed_users[user] = "processed_leecher01"
+        self.csr.execute("SELECT strikes, last_state FROM strikes WHERE leecher=?", [user])
+        row = self.csr.fetchone()
+        if row is not None:
+            # Returning leecher from a previous session or existing strike history
+            strikes, last_state = row
+            resumed_state = last_state if (last_state and last_state.startswith("processed_leecher")) else "processed_leecher01"
+            self.probed_users[user] = resumed_state
+            self.log_debug("%s: known leecher from earlier, continuing with warnings%s",
+                           (user, self._describe_strikes(strikes)))
             self.trigger_ui_refresh()
             return
 
         if (num_files <= 0 or num_folders <= 0 or force_user_check) and self.probed_users[user] != "requesting_shares":
-            self.log_debug("%s: verifying actual shares directly from peer…", user)
+            self.log_debug("%s: needs verification, requesting share list", user)
             self.probed_users[user] = "requesting_shares"
-            self.core.userbrowse.request_user_shares(user)
+            # Silence alone doesn't count against users, only together with too few files or numbers typical for bots
+            is_plausible = (meets_counts and meets_size and (num_files, num_folders) not in self.SUSPICIOUS_PATTERNS)
+            self._request_shares(user, (num_files, num_folders, shared_size) if is_plausible else None)
             self.trigger_ui_refresh()
             return
 
-        log_message = ("%s: leecher detected, sharing %s files in %s folders. Going to %s leecher when transfer starts.")
-
-        if self.settings["message"]:
-            notification_type = "message"
-        else:
-            notification_type = "log"
-
         self.probed_users[user] = "pending_leecher"
-        self.log_debug(log_message, (user, num_files, num_folders, notification_type))
+        try:
+            self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["pending_leecher", user])
+            self.conn.commit()
+        except Exception:
+            pass
+        self.log_debug("%s: not sharing enough (%s files in %s folders), treated as leecher, warning at next upload",
+                       (user, num_files, num_folders))
         self.trigger_ui_refresh()
+
+    def _accept_user(self, user, num_files, num_folders, shared_size, source):
+        self.probed_users[user] = "okay"
+        self.unstrike_leecher(user)
+        self.log_debug("%s: okay, sharing %s files in %s folders (%s).", (user, num_files, num_folders, source))
+        try:
+            self.csr.execute(
+                "INSERT OR REPLACE INTO verified_peers(user, num_files, num_folders, shared_size_mb, verified_at) "
+                "VALUES (?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))",
+                [user, num_files, num_folders, shared_size / (1024 * 1024)]
+            )
+            self.conn.commit()
+        except Exception as e:
+            self.log_debug("Failed to record verified peer %s: %s", (user, e))
+
+    def _request_shares(self, user, server_counts=None):
+        """Asks for the share list. Pass server counts that are good enough to accept if the user stays silent."""
+
+        request = self._share_requests[user] = ShareRequest(server_counts)
+        self.core.userbrowse.request_user_shares(user)
+        self._schedule_share_request_check(user, request, self.SHARE_REPLY_MINUTES * 60)
+
+    def _schedule_share_request_check(self, user, request, delay):
+        from pynicotine.events import events
+        events.schedule(delay=delay, callback=self._check_share_request, callback_args=(user, request))
+
+    def _check_share_request(self, user, request):
+        """Called when the time to answer is over."""
+
+        if self._is_unloaded or self._share_requests.get(user) is not request or request.outcome:
+            # Answered, failed or replaced in the meantime
+            return
+
+        if not self.core.users.login_status or self.core.users.statuses.get(user) == 0:
+            self._on_share_request_failed(user, "offline")
+            return
+
+        if request.progress_at is not None:
+            if time.monotonic() - request.progress_at < self.SHARE_PROGRESS_SECONDS:
+                self.log_debug("%s: share list is still arriving, waiting", user)
+                self._schedule_share_request_check(user, request, self.SHARE_PROGRESS_SECONDS)
+            else:
+                self._on_share_request_failed(user, "share list arrived only partly")
+            return
+
+        self._on_share_request_ignored(user, request)
+
+    def _on_share_request_failed(self, user, reason):
+        """The user had no chance to answer, so this doesn't count against them."""
+
+        state = self.probed_users.get(user)
+
+        if state == "check_before_ban":
+            self._share_requests[user].outcome = ShareRequest.FAILED
+        else:
+            del self._share_requests[user]
+
+            if state == "requesting_shares":
+                # Check again on the next queue attempt
+                del self.probed_users[user]
+
+        self.log_debug("%s: share request failed (%s), trying again later", (user, reason))
+        self.trigger_ui_refresh()
+
+    def _on_share_request_ignored(self, user, request):
+
+        state = self.probed_users.get(user)
+        self.log_debug("%s: no reply to share request within %d minutes", (user, self.SHARE_REPLY_MINUTES))
+
+        if state == "check_before_ban":
+            # Banned when the next upload starts
+            request.outcome = ShareRequest.IGNORED
+            return
+
+        del self._share_requests[user]
+
+        if state != "requesting_shares":
+            return
+
+        if request.server_counts:
+            self._accept_user(user, *request.server_counts, source="server, unverified")
+        elif request.has_upload_started:
+            self._warn_leecher(user)
+        else:
+            self.probed_users[user] = "pending_leecher"
+            self.log_debug("%s: treated as leecher, warning at next upload", user)
+
+        self.trigger_ui_refresh()
+
+    def _on_peer_connection_lost(self, username, msgs=None, **_unused):
+        """The connection couldn't be made, or was closed. The messages are those that weren't delivered."""
+
+        request = self._share_requests.get(username)
+
+        if request is None or request.outcome:
+            return
+
+        from pynicotine.slskmessages import SharedFileListRequest
+
+        if any(isinstance(msg, SharedFileListRequest) for msg in msgs or ()):
+            self._on_share_request_failed(username, "no connection")
+        elif request.progress_at is not None:
+            self._on_share_request_failed(username, "connection lost")
+
+        # Otherwise, the request was delivered. Idle connections are closed after a minute, so this means nothing.
+
+    def _on_share_list_progress(self, username, *_args, **_unused):
+
+        if username in self._share_requests:
+            self._share_requests[username].progress_at = time.monotonic()
+
+    def _connect_share_events(self):
+
+        from pynicotine.events import events
+
+        for event_name, callback in self._share_events:
+            events.connect(event_name, callback)
+
+    def _disconnect_share_events(self):
+
+        from pynicotine.events import events
+
+        for event_name, callback in self._share_events:
+            try:
+                events.disconnect(event_name, callback)
+            except (KeyError, ValueError):
+                # Not connected, since the plugin failed to load
+                pass
 
     def upload_queued_notification(self, user, virtual_path, real_path):
 
@@ -466,12 +1159,31 @@ class Plugin(BasePlugin):
         matched_pattern = self._is_name_banned(user)
         if matched_pattern:
             if not self.core.network_filter.is_user_banned(user):
-                self.log("%s: name matches banned pattern '%s', banning immediately.", (user, matched_pattern))
+                self.log_debug("%s: name matches banned pattern '%s', banning immediately.", (user, matched_pattern))
                 self.core.network_filter.ban_user(user)
             return
 
         if user in self.probed_users:
             return
+
+        # Check if user was verified within the configured cache window
+        cache_days = self.settings.get("verified_cache_days", 14)
+        if cache_days > 0:
+            try:
+                self.csr.execute(
+                    "SELECT num_files, num_folders, shared_size_mb, verified_at FROM verified_peers "
+                    "WHERE user=? AND date(verified_at) >= date('now', ?)",
+                    [user, f"-{cache_days} days"]
+                )
+                cached = self.csr.fetchone()
+                if cached:
+                    num_f, num_d, sz_mb, v_date = cached
+                    self.log_debug("%s: recognized as verified peer (%d files, %d dirs, %1.1f MB, cached on %s)",
+                                   (user, num_f, num_d, sz_mb or 0.0, v_date))
+                    self.probed_users[user] = "okay"
+                    return
+            except Exception as e:
+                self.log_debug("Failed to check verified_peers cache for %s: %s", (user, e))
 
         # reset strikes if no recent events
         self.csr.execute("UPDATE strikes set strikes=0, strikedate=null, last_state=null where date(strikedate) < date('now', '-90 days') and leecher=?", [user])
@@ -492,22 +1204,26 @@ class Plugin(BasePlugin):
             self.log_debug("%s: user was banned by us", user)
             self.csr.execute("update strikes set is_banned=1 where leecher=?", [user])
             self.conn.commit()
-            self.csr.execute("SELECT leecher, strikes, strikedate, ban_end_date FROM strikes where strikedate is not null and leecher=?", [user])
+            # Only bans set by the strike process have an end date. Manual bans don't, and never expire.
+            self.csr.execute("SELECT leecher, strikes, ban_end_date FROM strikes where ban_end_date is not null and leecher=?", [user])
             rows = self.csr.fetchall()
-            for leecher, strikes, strikedate, ban_end_date in rows:
+            for leecher, strikes, ban_end_date in rows:
                 self.log_debug("ban end date recorded: %s", [ban_end_date])
-                if ban_end_date is None:
-                    end_of_ban = datetime.strptime(strikedate, '%Y-%m-%d %H:%M:%S.%f') + timedelta(days=1)
-                else:
-                    try:
-                        end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S.%f')
-                    except ValueError:
-                        end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S')
+                try:
+                    end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S.%f')
+                except ValueError:
+                    end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S')
                 self.log_debug("%s: user was banned after %d strikes, ban expires %s", (user, strikes, end_of_ban))
                 if end_of_ban < datetime.now() and self.settings["auto_unban_leechers"]: # has the ban expired?
                     self.log_debug("%s: ban has expired, unban", user)
                     self.unstrike_leecher(leecher)
             self.trigger_ui_refresh()
+        else:
+            # Unbanned outside the plugin: drop the old end date, so it isn't applied to a later manual ban
+            self.csr.execute("update strikes set is_banned=0, ban_end_date=NULL where is_banned=1 and leecher=?", [user])
+            if self.csr.rowcount > 0:
+                self.conn.commit()
+                self.trigger_ui_refresh()
 
     def user_stats_notification(self, user, stats):
         try:
@@ -550,7 +1266,15 @@ class Plugin(BasePlugin):
                              [self.probed_users[user], user])
             self.conn.commit()
 
+        # Remove from verified_peers if struck or marked as leecher
+        try:
+            self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
+            self.conn.commit()
+        except Exception:
+            pass
+
         # we need to get these numbers regardless of whether warning level was raised
+        self._ensure_strike_row(user)
         self.csr.execute("SELECT leecher, strikes, unban_count FROM strikes where leecher=?", [user])
         rows = self.csr.fetchall()
         num_strikes = int(rows[0][1])
@@ -571,43 +1295,109 @@ class Plugin(BasePlugin):
                 self.conn.commit()
                 self.core.network_filter.ban_user(user)
                 if self.settings["ban_message"]:
+                    self._warned_users.add(user)
                     for line in self.settings["ban_message"].splitlines():
                         for placeholder, option_key in self.PLACEHOLDERS.items():
                             line = line.replace(placeholder, str(self.settings[option_key]))
                         line = line.replace("%leecher%", user)
                         self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
             else:
-                self.probed_users[user] = "check_before_ban"
-                self.log_debug("%s: final request shares before ban", user)
-                self.core.userbrowse.request_user_shares(user)
+                self._start_final_check(user)
 
         self.trigger_ui_refresh()
 
-    def unstrike_leecher(self, user):
+    def _start_final_check(self, user):
+        self.probed_users[user] = "check_before_ban"
+        try:
+            self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", ["check_before_ban", user])
+            self.conn.commit()
+        except Exception:
+            pass
+        self.log_debug("%s: final request shares before ban", user)
+        self._request_shares(user)
+
+    def _ensure_strike_row(self, user):
+        self.csr.execute("insert or ignore into strikes(leecher, strikes, strikes_total, mb_uploaded) "
+                         "values (?, 0, 0, 0)", [user])
+
+    def unstrike_leecher(self, user, lift_manual_ban=False):
         self.csr.execute("update strikes set strikes=0, strikedate=null, mb_uploaded=0, last_state=null where leecher=? and strikes > 0", [user])
         if self.csr.rowcount > 0:
             self.log_debug("%s: strikes reset", user)
         self.conn.commit()
 
         if self.core.network_filter.is_user_banned(user):
+            if not lift_manual_ban:
+                self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND ban_end_date IS NOT NULL", [user])
+                if self.csr.fetchone() is None:
+                    self.log_debug("%s: ban was not set by the strike process, keeping it", user)
+                    self.trigger_ui_refresh()
+                    return
+
             self.log("%s: unban", user)
             self.core.network_filter.unban_user(user)
-            self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL where leecher=?", [user])
+            self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL, "
+                             "mb_uploaded=0, last_state=NULL where leecher=?", [user])
             self.conn.commit()
 
+            # Forget the state that led to the ban, so the user is checked again on their next queue attempt
+            if self.probed_users.get(user) != "okay":
+                self.probed_users.pop(user, None)
+
         self.trigger_ui_refresh()
+
+    def _warn_leecher(self, user):
+        self.probed_users[user] = "processed_leecher01"
+
+        if self.settings["auto_ban_leechers"]:
+            self.strike_leecher(user)
+
+        if not self.settings["message"]:
+            self.log_debug("%s: not msgd to leecher due to plugin settings.", user)
+            self.trigger_ui_refresh()
+            return
+
+        self._warned_users.add(user)
+
+        for line in self.settings["message"].splitlines():
+            for placeholder, option_key in self.PLACEHOLDERS.items():
+                line = line.replace(placeholder, str(self.settings[option_key]))
+            line = line.replace("%leecher%", user)
+            self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
+
+        self.log_debug("%s: msgd leecher", user)
 
     def upload_started_notification(self, user, virtual_path, real_path):
 
         if user not in self.probed_users:
             return
 
-        self.log_debug("%s: upload started - status %s", (user, self.probed_users[user]))
+        self.log_debug("%s: upload started - status: %s", (user, self._describe_state(self.probed_users[user])))
 
-        if self.probed_users[user].startswith("processed_leecher"):
+        share_request = self._share_requests.get(user)
+
+        if share_request is not None:
+            share_request.has_upload_started = True
+
+        if self.probed_users[user] in ("check_before_ban", "pending_ban"):
+            # The warning limit may have been raised since the ban was prepared
+            self._ensure_strike_row(user)
+            self.csr.execute("SELECT strikes FROM strikes WHERE leecher=?", [user])
+            num_strikes = int(self.csr.fetchone()[0] or 0)
+            if num_strikes < self.settings["auto_ban_after"]:
+                self.log_debug("%s: only %d of %d warnings, resuming warnings instead of banning",
+                               (user, num_strikes, self.settings["auto_ban_after"]))
+                self.probed_users[user] = "processed_leecher01"
+
+        is_final_request_ignored = share_request is not None and share_request.outcome == ShareRequest.IGNORED
+
+        if (self.probed_users[user].startswith("processed_leecher")
+                or (self.probed_users[user] == "check_before_ban" and not is_final_request_ignored)):
             file_size = os.path.getsize(real_path) / (1024 * 1024)
             self.log_debug("%s: downloading %1.1f MB.", (user, file_size))
 
+            # Without auto-ban, leechers are never struck, so their row may not exist yet
+            self._ensure_strike_row(user)
             self.csr.execute("update strikes set mb_uploaded = mb_uploaded+?, last_state=? where leecher=?", [file_size, self.probed_users[user], user])
             self.conn.commit()
 
@@ -622,37 +1412,457 @@ class Plugin(BasePlugin):
 
         if self.probed_users[user] == "pending_leecher":
 
-            self.probed_users[user] = "processed_leecher01"
-
-            if self.settings["auto_ban_leechers"]:
-                self.strike_leecher(user)
-
-            if not self.settings["message"]:
-                self.log_debug("%s: not msgd to leecher due to plugin settings.", user)
-                self.trigger_ui_refresh()
-                return
-
-            for line in self.settings["message"].splitlines():
-                for placeholder, option_key in self.PLACEHOLDERS.items():
-                    line = line.replace(placeholder, str(self.settings[option_key]))
-                line = line.replace("%leecher%", user)
-                self.send_private(user, line, show_ui=self.settings["open_private_chat"], switch_page=False)
-
-            self.log_debug("%s: msgd leecher", user)
+            self._warn_leecher(user)
 
         elif self.probed_users[user].startswith("processed_leecher"):
-            self.log_debug("%s: %s", (user, self.probed_users[user]))
             llevel = int(self.probed_users[user][-2:])
             if llevel < self.settings["msg_repeat_after"] - 1:
                 llevel += 1
                 self.probed_users[user] = "processed_leecher{:02d}".format(llevel)
             else:
                 self.probed_users[user] = "pending_leecher"
+            try:
+                self.csr.execute("UPDATE strikes SET last_state=? WHERE leecher=?", [self.probed_users[user], user])
+                self.conn.commit()
+            except Exception:
+                pass
+
+        elif self.probed_users[user] == "check_before_ban":
+            if not self.settings["auto_ban_leechers"]:
+                pass
+
+            elif is_final_request_ignored:
+                # Don't let the user keep downloading by ignoring the request
+                self.log_debug("%s: no reply to final share request, banning", user)
+                self.probed_users[user] = "pending_ban"
+                self.strike_leecher(user)
+
+            elif share_request is None or share_request.outcome == ShareRequest.FAILED:
+                # Never reached the user, or Nicotine+ was restarted since
+                self.log_debug("%s: repeating final share request", user)
+                self._request_shares(user)
+
+            else:
+                self.log_debug("%s: waiting for reply to final share request", user)
 
         elif self.probed_users[user].startswith("pending_ban"):
             self.strike_leecher(user)
 
         self.trigger_ui_refresh()
+
+    # -------------------------------------------------------------------------
+    # Rud-o-meter (AI rating of replies to warnings)
+    # -------------------------------------------------------------------------
+
+    def incoming_private_chat_notification(self, user, line):
+
+        if self.settings["rude_provider"] == rudometer.PROVIDER_OFF or not line.strip():
+            return
+
+        if user in self._rude_lines:
+            # More lines of a reply we are already collecting
+            if len(self._rude_lines[user]) < self.RUDE_MAX_LINES:
+                self._rude_lines[user].append(line)
+            return
+
+        if user in self.core.buddies.users or not self._was_warned_recently(user):
+            return
+
+        self._rude_lines[user] = [line]
+
+        from pynicotine.events import events
+        events.schedule(delay=self.RUDE_COLLECT_SECONDS, callback=self._rate_reply, callback_args=(user,))
+
+    def _was_warned_recently(self, user):
+        if user in self._warned_users:
+            return True
+
+        self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND strikes_total > 0 AND laststrikedate >= datetime('now', ?)",
+                         [user, f"-{self.RUDE_REPLY_DAYS} days"])
+        return self.csr.fetchone() is not None
+
+    def _rate_reply(self, user):
+
+        lines = self._rude_lines.pop(user, None)
+
+        if self._is_unloaded or not lines:
+            return
+
+        now = time.monotonic()
+        self._rude_calls = [(when, name) for when, name in self._rude_calls if when > now - 24 * 3600]
+
+        if now < self._rude_paused_until:
+            self.log_debug("%s: reply not rated, rud-o-meter is paused after an error", user)
+            return
+
+        if (len(self._rude_calls) >= self.RUDE_MAX_DAILY
+                or sum(name == user for _when, name in self._rude_calls) >= self.RUDE_MAX_DAILY_PER_USER):
+            self.log_debug("%s: reply not rated, daily rud-o-meter limit reached", user)
+            return
+
+        self._rude_calls.append((now, user))
+        self._start_rating(user, "\n".join(lines))
+
+    def _start_rating(self, user, text):
+        """Rates a text in the background. If user is None, this is only a test."""
+
+        provider = self.settings["rude_provider"]
+        api_key = model = base_url = ""
+
+        if provider == rudometer.PROVIDER_CLAUDE:
+            api_key, model = self.settings["rude_claude_api_key"], self.settings["rude_claude_model"]
+        elif provider == rudometer.PROVIDER_CHATGPT:
+            model = self.settings["rude_chatgpt_model"]
+        elif provider == rudometer.PROVIDER_OPENROUTER:
+            model = self.settings["rude_openrouter_model"]
+        elif provider == rudometer.PROVIDER_OTHER:
+            api_key, model = self.settings["rude_other_api_key"], self.settings["rude_other_model"]
+            base_url = self.settings["rude_other_url"]
+
+        rater = rudometer.RudenessRater(provider, api_key, model, base_url, self.rude_accounts.get(provider))
+        text = rudometer.remove_names(text, [user, self.core.users.login_username])
+        threading.Thread(
+            target=self._rate_in_background, args=(rater, user, text, self.settings["message"]),
+            name="DeleechRudometer", daemon=True
+        ).start()
+
+    def _rate_in_background(self, rater, user, text, request_text):
+
+        from pynicotine.events import events
+
+        try:
+            score, reason = rater.rate(text, request_text)
+
+        except rudometer.RatingError as error:
+            events.invoke_main_thread(self._on_rating_failed, user, str(error), error.pause)
+
+        except Exception as error:
+            events.invoke_main_thread(self._on_rating_failed, user, f"unexpected error: {error!r}", 300)
+
+        else:
+            events.invoke_main_thread(self._on_rated, user, score, reason)
+
+    def _on_rating_failed(self, user, message, pause):
+
+        if self._is_unloaded:
+            return
+
+        if user is not None:
+            self._rude_paused_until = max(self._rude_paused_until, time.monotonic() + pause)
+
+        self.log("Rud-o-meter: could not rate %s: %s", ("the test" if user is None else f"reply of {user}", message))
+
+    def _on_rated(self, user, score, reason):
+
+        if self._is_unloaded:
+            return
+
+        if user is None:
+            self._rude_paused_until = 0
+            self.log("Rud-o-meter test: %s/10 (%s)", (score, reason))
+            return
+
+        if score < min(self.settings[key] for key in
+                       ("rude_show_from", "rude_strike_from", "rude_temp_ban_from", "rude_ban_from")):
+            self.log_debug("%s: rud-o-meter %s/10 (%s)", (user, score, reason))
+            return
+
+        is_trial = self.settings["rude_trial_mode"]
+        reaction = "shown"
+
+        if score >= self.settings["rude_ban_from"] and self._ban_for_rudeness(user, is_trial):
+            reaction = "would ban" if is_trial else "banned"
+
+        elif score >= self.settings["rude_temp_ban_from"] and not self.core.network_filter.is_user_banned(user):
+            days = self._ban_temporarily_for_rudeness(user, is_trial)
+            reaction = f"{'would ban' if is_trial else 'banned'} for {days} {'day' if days == 1 else 'days'}"
+
+        elif score >= self.settings["rude_strike_from"] and self._strike_for_rudeness(user, is_trial):
+            reaction = "would strike" if is_trial else "extra strike"
+
+        self.csr.execute("INSERT INTO rudeness(user, rated_at, score, reason, reaction) "
+                         "VALUES (?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ?, ?, ?)", [user, score, reason, reaction])
+        self.conn.commit()
+        self.log("%s: rud-o-meter %s/10 (%s) - %s", (user, score, reason, reaction))
+        self.trigger_ui_refresh()
+
+    def _ban_for_rudeness(self, user, is_trial):
+        """Returns False if the user is banned permanently already."""
+
+        self._ensure_strike_row(user)
+
+        if self.core.network_filter.is_user_banned(user):
+            self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND ban_end_date IS NOT NULL", [user])
+            if self.csr.fetchone() is None:
+                return False
+
+        if not is_trial:
+            # Bans without an end date are never lifted automatically
+            self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=NULL, last_state=NULL WHERE leecher=?", [user])
+            self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
+            self.conn.commit()
+            self.probed_users.pop(user, None)
+            self.core.network_filter.ban_user(user)
+
+        return True
+
+    def _ban_temporarily_for_rudeness(self, user, is_trial):
+        """Bans as long as the next ban for leeching would last. Returns the number of days."""
+
+        self._ensure_strike_row(user)
+        self.csr.execute("SELECT unban_count FROM strikes WHERE leecher=?", [user])
+        days = self.bans_2_days((self.csr.fetchone()[0] or 0) + 1)
+
+        if not is_trial:
+            self.csr.execute("UPDATE strikes SET is_banned=1, ban_end_date=?, last_state=NULL WHERE leecher=?",
+                             [str(datetime.now() + timedelta(days=days)), user])
+            self.csr.execute("DELETE FROM verified_peers WHERE user=?", [user])
+            self.conn.commit()
+            self.probed_users.pop(user, None)
+            self.core.network_filter.ban_user(user)
+
+        return days
+
+    def _strike_for_rudeness(self, user, is_trial):
+        """Returns False if strikes don't apply, because the user shares enough by now or is about to be banned anyway."""
+
+        state = self.probed_users.get(user, "")
+        is_active_leecher = not state or state == "pending_leecher" or state.startswith("processed_leecher")
+
+        if (not self.settings["auto_ban_leechers"] or not is_active_leecher
+                or self.core.network_filter.is_user_banned(user)):
+            return False
+
+        if not is_trial:
+            self._ensure_strike_row(user)
+            self.csr.execute("UPDATE strikes SET strikes=strikes+1, strikes_total=strikes_total+1, "
+                             "strikedate=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), "
+                             "laststrikedate=STRFTIME('%Y-%m-%d %H:%M:%f', 'now') WHERE leecher=?", [user])
+            self.conn.commit()
+            self.csr.execute("SELECT strikes FROM strikes WHERE leecher=?", [user])
+
+            if state and self.csr.fetchone()[0] >= self.settings["auto_ban_after"]:
+                self._start_final_check(user)
+
+        return True
+
+    def rudometer_command(self, args, **_unused):
+
+        if not args.strip():
+            return False
+
+        if self.settings["rude_provider"] == rudometer.PROVIDER_OFF:
+            self.output("Select an AI service in the DELEECH plugin settings first.")
+            return True
+
+        self.output("Rating the text, the result will appear in the log.")
+        self._start_rating(None, args)
+        return True
+
+    def _sign_in_to_ai_service(self, account, callback):
+        """Calls back in the main thread, with an error message or None."""
+
+        from pynicotine.events import events
+        from pynicotine.utils import open_uri
+
+        def sign_in():
+            error_message = None
+
+            try:
+                account.sign_in(lambda url: events.invoke_main_thread(open_uri, url))
+            except rudometer.RatingError as error:
+                error_message = str(error)
+            except Exception as error:
+                error_message = f"unexpected error: {error!r}"
+
+            events.invoke_main_thread(on_finished, error_message)
+
+        def on_finished(error_message):
+            if self._is_unloaded:
+                return
+
+            if error_message is None:
+                self._rude_paused_until = 0
+
+            self.log("Rud-o-meter: %s", error_message or f"signed in to {account.name}")
+            callback(error_message)
+
+        threading.Thread(target=sign_in, name="DeleechSignIn", daemon=True).start()
+
+    def _sign_out_of_ai_service(self, account):
+
+        from pynicotine.events import events
+
+        def sign_out():
+            hint = account.sign_out()
+            events.invoke_main_thread(self.log, "Rud-o-meter: signed out of %s. %s", (account.name, hint))
+
+        threading.Thread(target=sign_out, name="DeleechSignOut", daemon=True).start()
+
+    def _inject_rudometer_ui(self, dialog):
+
+        for option_name in ("rude_claude_api_key", "rude_other_api_key"):
+            dialog.option_widgets[option_name].set_visibility(False)
+
+        for account in self.rude_accounts.values():
+            self._add_account_row(dialog.primary_container, account)
+
+        self._add_rudeness_scale(dialog.option_widgets["rude_show_from"].get_parent())
+
+    def _add_rudeness_scale(self, next_row):
+        """Explains the scores, above the settings that refer to them."""
+
+        from gi.repository import Gtk
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=True)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6, visible=True)
+
+        def add_label(container, text, *position, **properties):
+            label = Gtk.Label(label=text, xalign=0, yalign=0, visible=True, **properties)
+
+            if position:
+                container.attach(label, *position, 1, 1)
+            else:
+                self._pack_widget(container, label)
+
+        add_label(box, "Rud-o-meter scale, with examples:", wrap=True)
+        self._pack_widget(box, grid)
+
+        for row, (score, meaning, example) in enumerate(rudometer.SCALE):
+            add_label(grid, score, 0, row)
+            add_label(grid, f"{meaning}\n\u201c{example}\u201d", 1, row, wrap=True, hexpand=True)
+
+        add_label(box, "To see the score of any other text, enter /rudometer <text> in a chat.", wrap=True)
+
+        container = next_row.get_parent()
+
+        if hasattr(container, "insert_child_after"):
+            container.insert_child_after(box, next_row.get_prev_sibling())
+        else:
+            position = container.get_children().index(next_row)
+            container.add(box)
+            container.reorder_child(box, position)
+
+    def _add_account_row(self, container, account):
+
+        from gi.repository import Gtk
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, visible=True)
+        label = Gtk.Label(xalign=0, hexpand=True, wrap=True, visible=True)
+        button = Gtk.Button(valign=Gtk.Align.CENTER, visible=True)
+
+        def update(message=None):
+            label.set_text(message or account.status)
+            button.set_label(f"Sign out of {account.name}" if account.is_signed_in else f"Continue with {account.name}")
+            button.set_sensitive(not account.is_signing_in)
+
+        def on_finished(error_message):
+            # The dialog may have been closed or loaded again in the meantime
+            if row.get_parent() is not None:
+                update(error_message)
+
+        def on_clicked(_button):
+            button.set_sensitive(False)
+
+            if account.is_signed_in:
+                self._sign_out_of_ai_service(account)
+                label.set_text(f"Signed out of {account.name}.")
+                return
+
+            label.set_text("Please continue in your web browser...")
+            self._sign_in_to_ai_service(account, on_finished)
+
+        button.connect("clicked", on_clicked)
+        update()
+        self._pack_widget(row, label)
+        self._pack_widget(row, button)
+        self._pack_widget(container, row)
+
+    # -------------------------------------------------------------------------
+    # Configuration Dialog Backup Hook
+    # -------------------------------------------------------------------------
+
+    def _hook_plugin_settings_dialog(self):
+        try:
+            from pynicotine.gtkgui.dialogs.pluginsettings import PluginSettings
+            if getattr(PluginSettings, "_deleech_backup_hooked", False):
+                return
+            orig_load_options = PluginSettings.load_options
+
+            def deleech_load_options(dlg, plugin_name, metasettings):
+                orig_load_options(dlg, plugin_name, metasettings)
+                try:
+                    p_name = getattr(self, "internal_name", "DELEECH")
+                    if plugin_name in ("DELEECH", p_name, "deleech"):
+                        self._inject_rudometer_ui(dlg)
+                        self._inject_configuration_backup_ui(dlg)
+                except Exception as e:
+                    self.log_debug("Failed to inject backup UI in PluginSettings: %s", e)
+
+            PluginSettings.load_options = deleech_load_options
+            PluginSettings._deleech_backup_hooked = True
+            PluginSettings._deleech_orig_load_options = orig_load_options
+            self.log_debug("Hooked PluginSettings dialog for DELEECH backup controls.")
+        except Exception as e:
+            self.log_debug("Could not hook PluginSettings: %s", e)
+
+    def _unhook_plugin_settings_dialog(self):
+        try:
+            from pynicotine.gtkgui.dialogs.pluginsettings import PluginSettings
+            if getattr(PluginSettings, "_deleech_backup_hooked", False):
+                PluginSettings.load_options = getattr(PluginSettings, "_deleech_orig_load_options", PluginSettings.load_options)
+                PluginSettings._deleech_backup_hooked = False
+                self.log_debug("Unhooked PluginSettings dialog.")
+        except Exception:
+            pass
+
+    def _inject_configuration_backup_ui(self, dialog):
+        try:
+            from gi.repository import Gtk
+            latest = self._get_latest_backup()
+            latest_text = f"Latest startup backup: {os.path.basename(latest)}" if latest else "No database backups available."
+
+            group_box = dialog._generate_group_container("Database Backups")
+
+            backup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, visible=True)
+            backup_row.set_hexpand(True)
+
+            info_label = Gtk.Label(label=latest_text, xalign=0, hexpand=True, wrap=True, visible=True)
+            self._pack_widget(backup_row, info_label, expand=True, fill=True)
+
+            btn_revert = Gtk.Button(label="Revert to Latest Backup", visible=True)
+            btn_revert.set_sensitive(bool(latest))
+
+            def do_revert():
+                success, msg = self.revert_to_latest_backup()
+                if success:
+                    new_latest = self._get_latest_backup()
+                    active_info = os.path.basename(new_latest) if new_latest else "None"
+                    info_label.set_text(f"Database successfully reverted!\nActive backup restored: {active_info}")
+                    btn_revert.set_sensitive(bool(new_latest))
+                else:
+                    info_label.set_text(f"Revert failed: {msg}")
+
+            def on_revert_btn_clicked(_b):
+                try:
+                    from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+                    dlg = MessageDialog(
+                        parent=dialog,
+                        title="Revert Database",
+                        message=f"Are you sure you want to revert to the latest database backup?\n({os.path.basename(latest)})\n\nThe current database will be archived before replacement.",
+                        buttons=[("cancel", "Cancel"), ("revert", "Revert")],
+                        destructive_response_id="revert",
+                        callback=lambda d, resp, data: do_revert() if resp == "revert" else None
+                    )
+                    dlg.show()
+                except Exception:
+                    do_revert()
+
+            btn_revert.connect("clicked", on_revert_btn_clicked)
+            self._pack_widget(backup_row, btn_revert)
+            self._pack_widget(group_box, backup_row)
+        except Exception as e:
+            self.log_debug("Failed to inject backup UI into PluginSettings: %s", e)
 
     # -------------------------------------------------------------------------
     # UI Transparency (GTK Monitor Tab & TreeView)
@@ -668,6 +1878,9 @@ class Plugin(BasePlugin):
             self.log_debug("UI initialization skipped: %s", e)
 
     def _setup_ui(self):
+        if self._is_unloaded:
+            return False
+
         try:
             from gi.repository import GLib, Gio
             import pynicotine.gtkgui.application as app_module
@@ -770,6 +1983,10 @@ class Plugin(BasePlugin):
         self.filter_entry = Gtk.Entry()
         self.filter_entry.set_placeholder_text("Filter leechers...")
         self.filter_entry.set_width_chars(25)
+        saved_filter = self.settings.get("filter_text", "")
+        if saved_filter:
+            self._filter_text = saved_filter
+            self.filter_entry.set_text(saved_filter)
         self.filter_entry.connect("changed", self._on_filter_changed)
         self._pack_widget(toolbar_start_content, self.filter_entry)
 
@@ -793,6 +2010,10 @@ class Plugin(BasePlugin):
         btn_reset = Gtk.Button(label="Reset Strikes")
         btn_reset.connect("clicked", self._on_reset_clicked)
         self._pack_widget(toolbar_end_content, btn_reset)
+
+        btn_revert = Gtk.Button(label="Revert DB Backup")
+        btn_revert.connect("clicked", self._on_revert_backup_clicked)
+        self._pack_widget(toolbar_end_content, btn_revert)
 
         # Toolbar is the first child of page_container
         self._pack_widget(page_container, toolbar)
@@ -824,7 +2045,7 @@ class Plugin(BasePlugin):
             "status": {
                 "column_type": "text",
                 "title": "Status",
-                "width": 140,
+                "width": 210,
             },
             "strikes": {
                 "column_type": "number",
@@ -861,6 +2082,12 @@ class Plugin(BasePlugin):
                 "title": "Last Activity",
                 "width": 160,
             },
+            "rudeness": {
+                "column_type": "text",
+                "title": "Rud-o-meter",
+                "width": 150,
+                "sort_column": "rudeness_data" if has_gobject else "rudeness",
+            },
         }
 
         if has_gobject:
@@ -868,6 +2095,7 @@ class Plugin(BasePlugin):
             columns["strikes_total_data"] = {"data_type": GObject.TYPE_UINT}
             columns["uploaded_data"] = {"data_type": GObject.TYPE_UINT64}
             columns["unbans_data"] = {"data_type": GObject.TYPE_UINT}
+            columns["rudeness_data"] = {"data_type": GObject.TYPE_UINT}
 
         # Seed and ensure config.sections["columns"]["deleech"] exists for persistence
         try:
@@ -898,6 +2126,19 @@ class Plugin(BasePlugin):
                 self.treeview.model.connect("sort-column-changed", self._on_sort_column_changed)
             except Exception:
                 pass
+
+        # Right-click context menu with Nicotine+ "User Actions" submenu
+        from pynicotine.gtkgui.widgets.popupmenu import PopupMenu, UserPopupMenu
+
+        self.popup_menu_users = UserPopupMenu(window.application, tab_name="deleech")
+        self.popup_menu = PopupMenu(
+            window.application, parent=self.treeview.widget, callback=self._on_popup_menu
+        )
+        self.popup_menu.add_items(
+            ("#" + "Reset Strikes", self._on_reset_clicked),
+            ("", None),
+            (">" + "User Actions", self.popup_menu_users)
+        )
 
         self._pack_widget(page_container, scrolled, expand=True, fill=True)
 
@@ -1027,9 +2268,18 @@ class Plugin(BasePlugin):
                     except Exception:
                         pass
 
+                for menu in (self.popup_menu, self.popup_menu_users):
+                    if menu is not None:
+                        try:
+                            menu.destroy()
+                        except Exception:
+                            pass
+
                 self.ui_page = None
                 self._tab_handler = None
                 self.treeview = None
+                self.popup_menu = None
+                self.popup_menu_users = None
                 self.stats_label = None
                 self.filter_entry = None
                 self.window = None
@@ -1053,12 +2303,58 @@ class Plugin(BasePlugin):
             self.log_debug("Failed to record sort column change: %s", e)
 
 
+    def _start_periodic_refresh(self):
+        self._stop_periodic_refresh()
+        interval = self.settings.get("ui_refresh_interval", 30)
+        if interval > 0:
+            try:
+                from gi.repository import GLib
+                self._refresh_timeout_id = GLib.timeout_add_seconds(interval, self._on_periodic_refresh)
+            except Exception:
+                pass
+
+    def _stop_periodic_refresh(self):
+        if getattr(self, "_refresh_timeout_id", None):
+            try:
+                from gi.repository import GLib
+                GLib.source_remove(self._refresh_timeout_id)
+            except Exception:
+                pass
+            self._refresh_timeout_id = None
+
+    def _on_periodic_refresh(self):
+        self.trigger_ui_refresh()
+        interval = self.settings.get("ui_refresh_interval", 30)
+        if interval > 0:
+            try:
+                from gi.repository import GLib
+                self._refresh_timeout_id = GLib.timeout_add_seconds(interval, self._on_periodic_refresh)
+            except Exception:
+                pass
+        else:
+            self._refresh_timeout_id = None
+        return False  # Do not automatically repeat; we reschedule manually to catch setting changes
+
     def trigger_ui_refresh(self):
         try:
             from gi.repository import GLib
             GLib.idle_add(self.refresh_ui)
         except Exception:
             pass
+
+    @staticmethod
+    def _describe_strikes(strikes):
+        if not strikes:
+            return ""
+        return f" ({strikes} {'strike' if strikes == 1 else 'strikes'})"
+
+    def _describe_state(self, state, strikes=0):
+        """Wording for the internal states, used in both the monitor and the log."""
+
+        if state.startswith("processed_leecher"):
+            return "Leecher, warned" + self._describe_strikes(strikes)
+
+        return self.STATE_DESCRIPTIONS.get(state, state)
 
     def refresh_ui(self):
         if not self.treeview or not self.ui_page:
@@ -1073,6 +2369,10 @@ class Plugin(BasePlugin):
             db_rows = self.csr.fetchall()
             quota_mb = self.settings.get("leecher_quota_mb", 200)
 
+            # Highest score of each user, the latest one if there are several
+            self.csr.execute("SELECT user, score, reaction FROM rudeness ORDER BY score, id")
+            rudeness = {user: (score, reaction) for user, score, reaction in self.csr.fetchall()}
+
             records = {}
             total_banned = 0
             total_mb = 0.0
@@ -1085,27 +2385,11 @@ class Plugin(BasePlugin):
                     total_banned += 1
 
                 if is_banned:
-                    status_str = "BANNED"
+                    status_str = "Banned temporarily" if ban_end else "Banned permanently"
                 elif user in self.probed_users:
-                    st = self.probed_users[user]
-                    if st == "pending_ban":
-                        status_str = "Pending Ban"
-                    elif st == "check_before_ban":
-                        status_str = "Final Audit Before Ban"
-                    elif st == "leecher_exceeded_quota":
-                        status_str = "Quota Exceeded"
-                    elif st.startswith("processed_leecher"):
-                        status_str = f"Warned ({strikes} strikes)"
-                    elif st == "pending_leecher":
-                        status_str = "Warning Pending"
-                    elif st == "requesting_shares":
-                        status_str = "Auditing Shares"
-                    elif st == "okay":
-                        status_str = "Okay"
-                    else:
-                        status_str = st
+                    status_str = self._describe_state(self.probed_users[user], strikes)
                 else:
-                    status_str = last_st or (f"Warned ({strikes} strikes)" if strikes > 0 else "Inactive")
+                    status_str = "Inactive" + self._describe_strikes(strikes)
 
                 records[user] = {
                     "user": user,
@@ -1122,17 +2406,9 @@ class Plugin(BasePlugin):
             # Also display users currently being probed in this session
             for user, st in self.probed_users.items():
                 if user not in records and st != "okay":
-                    if st == "requesting_stats":
-                        st_str = "Requesting Stats"
-                    elif st == "requesting_shares":
-                        st_str = "Auditing Shares"
-                    elif st == "pending_leecher":
-                        st_str = "Warning Pending"
-                    else:
-                        st_str = st
                     records[user] = {
                         "user": user,
-                        "status": st_str,
+                        "status": self._describe_state(st),
                         "strikes": 0,
                         "strikes_total": 0,
                         "uploaded": f"0.0 / {quota_mb} MB",
@@ -1160,17 +2436,18 @@ class Plugin(BasePlugin):
             visible_users = set()
             column_ids = [
                 "user", "status", "strikes", "strikes_total",
-                "uploaded", "ban_expiry", "unbans", "last_activity"
+                "uploaded", "ban_expiry", "unbans", "last_activity", "rudeness"
             ]
             has_hidden = hasattr(self.treeview, "_column_ids") and "strikes_data" in self.treeview._column_ids
             if has_hidden:
-                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data"])
+                column_ids.extend(["strikes_data", "strikes_total_data", "uploaded_data", "unbans_data", "rudeness_data"])
 
             for user, data in records.items():
                 if filter_query and filter_query not in user.lower() and filter_query not in data["status"].lower():
                     continue
 
                 visible_users.add(user)
+                score, reaction = rudeness.get(user, (0, ""))
                 row_values = [
                     str(data["user"]),
                     str(data["status"]),
@@ -1180,6 +2457,7 @@ class Plugin(BasePlugin):
                     str(data["ban_expiry"]),
                     str(data["unbans"]),
                     str(data["last_activity"]),
+                    f"{score}/10 ({reaction})" if reaction else "-",
                 ]
                 if has_hidden:
                     row_values.extend([
@@ -1187,6 +2465,7 @@ class Plugin(BasePlugin):
                         int(data.get("strikes_total", 0)),
                         int(data.get("uploaded_raw_kb", 0)),
                         int(data.get("unbans", 0)),
+                        int(score),
                     ])
 
                 if user in self.treeview.iterators:
@@ -1213,12 +2492,45 @@ class Plugin(BasePlugin):
 
     def _on_filter_changed(self, entry):
         self._filter_text = entry.get_text().strip()
+        self.settings["filter_text"] = self._filter_text
         self.refresh_ui()
 
     def _on_refresh_clicked(self, button):
         self.refresh_ui()
 
-    def _on_unban_clicked(self, button):
+    def _on_popup_menu(self, _menu, _widget):
+        self.popup_menu_users.clear()
+
+        if not self.treeview:
+            return
+
+        selected_users = []
+        for iterator in self.treeview.get_selected_rows():
+            user = self.treeview.get_row_value(iterator, "user")
+            if user and user not in selected_users:
+                selected_users.append(user)
+
+        if not selected_users:
+            return
+
+        from pynicotine.gtkgui.widgets.popupmenu import UserPopupMenu
+
+        # Multiple users, create submenus for some of them
+        if len(selected_users) > 1:
+            for user in selected_users[:20]:
+                popup = UserPopupMenu(self.window.application, username=user, tab_name="deleech")
+                popup.update_model()
+                popup.toggle_user_items()
+                self.popup_menu_users.add_items((">" + user, popup))
+                self.popup_menu_users.update_model()
+            return
+
+        # Single user, add items directly to "User Actions" submenu
+        self.popup_menu_users.setup_user_menu(selected_users[0])
+        self.popup_menu_users.update_model()
+        self.popup_menu_users.toggle_user_items()
+
+    def _on_unban_clicked(self, *_args):
         if not self.treeview:
             return
         selected = list(self.treeview.get_selected_rows())
@@ -1227,10 +2539,10 @@ class Plugin(BasePlugin):
         for iterator in selected:
             user = self.treeview.get_row_value(iterator, "user")
             if user:
-                self.unstrike_leecher(user)
+                self.unstrike_leecher(user, lift_manual_ban=True)
         self.refresh_ui()
 
-    def _on_reset_clicked(self, button):
+    def _on_reset_clicked(self, *_args):
         if not self.treeview:
             return
         selected = list(self.treeview.get_selected_rows())
@@ -1243,11 +2555,37 @@ class Plugin(BasePlugin):
                     "UPDATE strikes SET strikes=0, strikedate=NULL, mb_uploaded=0, last_state=NULL WHERE leecher=?",
                     [user]
                 )
+                self.csr.execute("DELETE FROM rudeness WHERE user=?", [user])
                 self.conn.commit()
                 if user in self.probed_users:
                     self.probed_users[user] = "okay"
                 self.log("%s: strikes reset via UI", user)
         self.refresh_ui()
+
+    def _on_revert_backup_clicked(self, button):
+        latest = self._get_latest_backup()
+        if not latest:
+            self.log("No database backup files found in %s.", self.backup_dir)
+            return
+
+        latest_name = os.path.basename(latest)
+        try:
+            from pynicotine.gtkgui.widgets.dialogs import MessageDialog
+            def on_response(_dialog, response_id, _data):
+                if response_id == "revert":
+                    self.revert_to_latest_backup()
+
+            dlg = MessageDialog(
+                parent=self.window,
+                title="Revert Database",
+                message=f"Are you sure you want to revert to the latest database backup?\n({latest_name})\n\nThe current database will be archived before replacement.",
+                buttons=[("cancel", "Cancel"), ("revert", "Revert")],
+                destructive_response_id="revert",
+                callback=on_response
+            )
+            dlg.show()
+        except Exception:
+            self.revert_to_latest_backup()
 
     def _on_browse_clicked(self, button):
         if not self.treeview:

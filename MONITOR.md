@@ -12,15 +12,15 @@ The **DELEECH Monitor** is an integrated graphical user interface tab embedded d
 By providing transparent inspection and real-time feedback, the monitor eliminates the "black box" behavior of automated anti-leeching.
 
 ```
-+----------------------------------------------------------------------------------------------------+
-|  [Filter: text...   ]                   [Refresh] [Browse Shares] [Unban Selected] [Reset Strikes]  |
-|  Tracked Leechers: 42 | Currently Banned: 3 | Cumulative Upload: 1,248.5 MB                        |
-+----------------------------------------------------------------------------------------------------+
-| Leecher    | Status            | Strikes | Total | Uploaded / Quota | Ban Expiry         | Unbans  |
-+------------+-------------------+---------+-------+------------------+--------------------+---------+
-| BadUser01  | BANNED            |    3    |   5   | 204.2 / 200 MB   | 2026-09-18 14:22   |    1    |
-| SneakyPeer | Auditing Shares   |    1    |   1   |  45.0 / 200 MB   | -                  |    0    |
-| HeavyLeech | Warned (2 strikes)|    2    |   2   | 188.0 / 200 MB   | -                  |    0    |
++-------------------------------------------------------------------------------------------------------------------+
+|  [Filter: text...   ]       [Refresh] [Browse Shares] [Unban Selected] [Reset Strikes] [Revert DB Backup]         |
+|  Tracked Leechers: 42 | Currently Banned: 3 | Cumulative Upload: 1,248.5 MB                                      |
++-------------------------------------------------------------------------------------------------------------------+
+| Leecher    | Status                          | Strikes | Total | Uploaded / Quota | Ban Expiry         | Unbans  |
++------------+---------------------------------+---------+-------+------------------+--------------------+---------+
+| BadUser01  | Banned temporarily              |    3    |   5   | 204.2 / 200 MB   | 2026-09-18 14:22   |    1    |
+| SneakyPeer | Checking share list             |    1    |   1   |  45.0 / 200 MB   | -                  |    0    |
+| HeavyLeech | Leecher, warned (2 strikes)     |    2    |   2   | 188.0 / 200 MB   | -                  |    0    |
 +----------------------------------------------------------------------------------------------------+
 ```
 
@@ -95,7 +95,7 @@ sequenceDiagram
     participant Win as GTK MainWindow
 
     Core->>Plugin: init() / loaded_notification()
-    Plugin->>Plugin: dbinit(), _compile_banned_patterns()
+    Plugin->>Plugin: dbinit(), _rehydrate_state(), _compile_banned_patterns()
     Note over Plugin,GLib: Asynchronous UI Attachment
     Plugin->>GLib: GLib.idle_add(self._setup_ui)
     
@@ -220,7 +220,7 @@ flowchart LR
     subgraph ListStoreRecord["Gtk.ListStore Row"]
         subgraph DisplayCols["Human-Visible Text Columns"]
             ColUser["'BadUser'"]
-            ColStatus["'Warned (3 strikes)'"]
+            ColStatus["'Leecher, warned (3 strikes)'"]
             ColStrikesText["'3'"]
             ColTotalText["'7'"]
             ColUpText["'128.5 / 200 MB'"]
@@ -261,13 +261,14 @@ flowchart LR
 | Column ID | Visible Header | Type | Width | Sort Column | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `user` | **Leecher** | Text | 150 px | Self (Ascending) | Peer username; acts as unique row iterator key. |
-| `status` | **Status** | Text | 140 px | Self | Current enforcement status or state machine badge. |
+| `status` | **Status** | Text | 210 px | Self | Current enforcement status or state machine badge. |
 | `strikes` | **Strikes** | Number | 75 px | `strikes_data` (UINT) | Current warning strikes count (default sort: Descending). |
 | `strikes_total`| **Total Strikes** | Number | 95 px | `strikes_total_data` (UINT) | Cumulative lifetime strike count. |
 | `uploaded` | **Uploaded / Quota**| Text | 140 px | `uploaded_data` (UINT64) | Bandwidth transferred vs configured leecher limit (in MB). |
 | `ban_expiry` | **Ban Expiry** | Text | 160 px | Self | ISO timestamp when ban unlocks (or `-` if not banned). |
 | `unbans` | **Unbans** | Number | 75 px | `unbans_data` (UINT) | Number of times the peer has been unbanned. |
 | `last_activity`| **Last Activity**| Text | 160 px | Self | Timestamp of most recent strike, scan, or session event. |
+| `rudeness` | **Rud-o-meter** | Text | 150 px | `rudeness_data` (UINT) | Highest rudeness score of the last 90 days and the reaction to it (or `-`). |
 
 ### 5.2 Persistence of Sort & Column Preferences
 
@@ -359,16 +360,16 @@ stateDiagram-v2
 
 | State Machine State | Displayed Badge in Monitor | Condition |
 | :--- | :--- | :--- |
-| `is_banned == 1` | `BANNED` | User is currently banned in `core.network_filter`. |
-| `pending_ban` | `Pending Ban` | Final warning issued; ban will trigger on next transfer start. |
-| `check_before_ban` | `Final Audit Before Ban` | User is undergoing last-chance direct peer share audit before ban. |
-| `leecher_exceeded_quota` | `Quota Exceeded` | User exceeded maximum allowed bandwidth transfer without sharing. |
-| `processed_leecher<nn>` | `Warned (<n> strikes)` | User has received warnings and accumulated strikes. |
-| `pending_leecher` | `Warning Pending` | Identified as non-sharing; warning message queued. |
-| `requesting_shares` | `Auditing Shares` | Inspecting peer's shared directories directly. |
-| `requesting_stats` | `Requesting Stats` | Fetching initial stats from Soulseek server. |
+| `is_banned == 1` | `Banned temporarily` or `Banned permanently` | User is currently banned in `core.network_filter`. Permanent bans have no `ban_end_date`. |
+| `pending_ban` | `Ban at next upload` | Final warning issued; ban will trigger on next transfer start. |
+| `check_before_ban` | `Final check before ban` | User is undergoing last-chance direct peer share audit before ban. |
+| `leecher_exceeded_quota` | `Quota exceeded` | User exceeded maximum allowed bandwidth transfer without sharing. |
+| `processed_leecher<nn>` | `Leecher, warned (<n> strikes)` | User has received warnings and accumulated strikes. |
+| `pending_leecher` | `Leecher, warning at next upload` | Identified as non-sharing; warning message queued. |
+| `requesting_shares` | `Checking share list` | Inspecting peer's shared directories directly. |
+| `requesting_stats` | `Checking` | Fetching initial stats from Soulseek server. |
 | `okay` | `Okay` | Peer satisfies sharing requirements. |
-| DB record (no active state) | `Warned (<n> strikes)` or `Inactive` | Historical record stored in SQLite; not currently transferring. |
+| DB record (no active state) | `Inactive (<n> strikes)` or `Inactive` | Historical record stored in SQLite; not currently transferring. |
 
 ---
 
@@ -425,13 +426,17 @@ flowchart TD
   - Also triggered by **double-clicking** any row or pressing **Enter**.
 - **Unban Selected**:
   - Supports multi-selection.
-  - Invokes `self.unstrike_leecher(user)`:
+  - Invokes `self.unstrike_leecher(user, lift_manual_ban=True)`, which also lifts manual bans:
     - Removes peer from Nicotine+'s active ban filter (`core.network_filter.unban_user`).
     - Sets `is_banned = 0`, increments `unban_count`, timestamps `unban_date`, and clears `ban_end_date`.
 - **Reset Strikes**:
   - Supports multi-selection.
   - Resets active strike count, uploaded MB, and status flags back to zero in the database while retaining lifetime audit history (`strikes_total`).
   - Sets active state to `"okay"`, giving the peer a clean slate.
+- **Right-Click Context Menu**:
+  - Offers *Reset Strikes* for the selected rows.
+  - Includes Nicotine+'s native **User Actions** submenu (`UserPopupMenu`): profile, private message, browse files, add buddy, ban/ignore user or IP, show IP address, private rooms.
+  - With multiple rows selected, *User Actions* lists one submenu per user (up to 20).
 
 ---
 
