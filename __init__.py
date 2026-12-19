@@ -859,25 +859,26 @@ class Plugin(BasePlugin):
             self.log_debug("%s: user was banned by us", user)
             self.csr.execute("update strikes set is_banned=1 where leecher=?", [user])
             self.conn.commit()
-            # Quota bans can have an end date without a strikedate. Bans with neither have no known
-            # expiry (e.g. manual bans of users without active strikes), and are left alone.
-            self.csr.execute("SELECT leecher, strikes, strikedate, ban_end_date FROM strikes "
-                             "where (strikedate is not null or ban_end_date is not null) and leecher=?", [user])
+            # Only bans set by the strike process have an end date. Manual bans don't, and never expire.
+            self.csr.execute("SELECT leecher, strikes, ban_end_date FROM strikes where ban_end_date is not null and leecher=?", [user])
             rows = self.csr.fetchall()
-            for leecher, strikes, strikedate, ban_end_date in rows:
+            for leecher, strikes, ban_end_date in rows:
                 self.log_debug("ban end date recorded: %s", [ban_end_date])
-                if ban_end_date is None:
-                    end_of_ban = datetime.strptime(strikedate, '%Y-%m-%d %H:%M:%S.%f') + timedelta(days=1)
-                else:
-                    try:
-                        end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S.%f')
-                    except ValueError:
-                        end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S')
+                try:
+                    end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S.%f')
+                except ValueError:
+                    end_of_ban = datetime.strptime(ban_end_date, '%Y-%m-%d %H:%M:%S')
                 self.log_debug("%s: user was banned after %d strikes, ban expires %s", (user, strikes, end_of_ban))
                 if end_of_ban < datetime.now() and self.settings["auto_unban_leechers"]: # has the ban expired?
                     self.log_debug("%s: ban has expired, unban", user)
                     self.unstrike_leecher(leecher)
             self.trigger_ui_refresh()
+        else:
+            # Unbanned outside the plugin: drop the old end date, so it isn't applied to a later manual ban
+            self.csr.execute("update strikes set is_banned=0, ban_end_date=NULL where is_banned=1 and leecher=?", [user])
+            if self.csr.rowcount > 0:
+                self.conn.commit()
+                self.trigger_ui_refresh()
 
     def user_stats_notification(self, user, stats):
         try:
@@ -970,13 +971,20 @@ class Plugin(BasePlugin):
         self.csr.execute("insert or ignore into strikes(leecher, strikes, strikes_total, mb_uploaded) "
                          "values (?, 0, 0, 0)", [user])
 
-    def unstrike_leecher(self, user):
+    def unstrike_leecher(self, user, lift_manual_ban=False):
         self.csr.execute("update strikes set strikes=0, strikedate=null, mb_uploaded=0, last_state=null where leecher=? and strikes > 0", [user])
         if self.csr.rowcount > 0:
             self.log_debug("%s: strikes reset", user)
         self.conn.commit()
 
         if self.core.network_filter.is_user_banned(user):
+            if not lift_manual_ban:
+                self.csr.execute("SELECT 1 FROM strikes WHERE leecher=? AND ban_end_date IS NOT NULL", [user])
+                if self.csr.fetchone() is None:
+                    self.log_debug("%s: ban was not set by the strike process, keeping it", user)
+                    self.trigger_ui_refresh()
+                    return
+
             self.log("%s: unban", user)
             self.core.network_filter.unban_user(user)
             self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL, "
@@ -1823,7 +1831,7 @@ class Plugin(BasePlugin):
         for iterator in selected:
             user = self.treeview.get_row_value(iterator, "user")
             if user:
-                self.unstrike_leecher(user)
+                self.unstrike_leecher(user, lift_manual_ban=True)
         self.refresh_ui()
 
     def _on_reset_clicked(self, *_args):

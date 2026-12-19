@@ -425,7 +425,7 @@ flowchart TD
   - Also triggered by **double-clicking** any row or pressing **Enter**.
 - **Unban Selected**:
   - Supports multi-selection.
-  - Invokes `self.unstrike_leecher(user)`:
+  - Invokes `self.unstrike_leecher(user, lift_manual_ban=True)`, which also lifts manual bans:
     - Removes peer from Nicotine+'s active ban filter (`core.network_filter.unban_user`).
     - Sets `is_banned = 0`, increments `unban_count`, timestamps `unban_date`, and clears `ban_end_date`.
 - **Reset Strikes**:

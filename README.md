@@ -138,7 +138,9 @@ ban_days = int(10 ** (unban_count / 5))
 
 ### Automatic unban
 
-When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state, including the uploaded volume counted towards the quota. The user's shares are checked again the next time they queue an upload. Bans with neither a recorded end date nor an active strike date are not lifted automatically.
+When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state, including the uploaded volume counted towards the quota. The user's shares are checked again the next time they queue an upload.
+
+Manual bans and username pattern bans have no end date and are never lifted automatically, even if the user later shares enough. Use **Unban Selected** or Nicotine+'s own menu to lift them.
 
 ### Upload quota
 
