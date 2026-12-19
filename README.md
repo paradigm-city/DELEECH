@@ -93,7 +93,7 @@ Warnings are sent when an upload starts. The warning frequency is controlled by 
 
 ### Automatic bans
 
-If automatic banning is enabled, the plugin increments strikes and bans users after they exceed the configured warning threshold.
+If automatic banning is enabled, the plugin increments strikes and bans users once they have received the configured number of warnings.
 
 Default values:
 
@@ -102,10 +102,14 @@ Default values:
 
 The current implementation bans when:
 
-- the strike count grows beyond `auto_ban_after`, or
+- the strike count reaches `auto_ban_after`, or
 - the user's downloaded volume exceeds `leecher_quota_mb`. This is used to handle high volume leechers. 
 
-Before the final ban in the normal warning path, DELEECH performs one more share verification request.
+Before the final ban in the normal warning path, DELEECH performs one more share verification request, sent together with the last warning:
+
+- If the user now shares enough, their strikes are cleared and they are not banned.
+- If the shares are still insufficient, the ban takes effect when their next upload starts.
+- If the user has not answered the request by the time their next upload starts, they are banned as well. If a late answer shows sufficient shares, the ban is lifted again.
 
 ### Ban duration growth (Fibonacci & Exponential)
 
@@ -132,7 +136,7 @@ ban_days = int(10 ** (unban_count / 5))
 
 ### Automatic unban
 
-When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state.
+When a banned user appears again, the plugin checks the stored `ban_end_date`. If the ban has expired, it automatically unbans the user and clears the active strike state, including the uploaded volume counted towards the quota. The user's shares are checked again the next time they queue an upload.
 
 ### Upload quota
 

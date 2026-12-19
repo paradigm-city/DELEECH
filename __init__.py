@@ -935,7 +935,7 @@ class Plugin(BasePlugin):
         if self.probed_users[user].startswith("processed_leecher"):
             self.log_debug("%s: warning level set to %s", (user, num_strikes))
 
-        if num_strikes > self.settings["auto_ban_after"] or self.probed_users[user] == "leecher_exceeded_quota":
+        if num_strikes >= self.settings["auto_ban_after"] or self.probed_users[user] == "leecher_exceeded_quota":
             if self.probed_users[user] == "pending_ban" or self.probed_users[user] == "leecher_exceeded_quota":
                 self.log("%s: banning leecher after %s warnings", (user, num_strikes))
                 ban_days = self.bans_2_days(unban_count + 1)
@@ -976,8 +976,13 @@ class Plugin(BasePlugin):
         if self.core.network_filter.is_user_banned(user):
             self.log("%s: unban", user)
             self.core.network_filter.unban_user(user)
-            self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL where leecher=?", [user])
+            self.csr.execute("update strikes set is_banned=0, unban_count=unban_count+1, unban_date=STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ban_end_date=NULL, "
+                             "mb_uploaded=0, last_state=NULL where leecher=?", [user])
             self.conn.commit()
+
+            # Forget the state that led to the ban, so the user is checked again on their next queue attempt
+            if self.probed_users.get(user) != "okay":
+                self.probed_users.pop(user, None)
 
         self.trigger_ui_refresh()
 
@@ -1039,6 +1044,13 @@ class Plugin(BasePlugin):
                 self.conn.commit()
             except Exception:
                 pass
+
+        elif self.probed_users[user] == "check_before_ban":
+            # Final share request is still unanswered. Don't let the user keep downloading by ignoring it.
+            if self.settings["auto_ban_leechers"]:
+                self.log_debug("%s: no reply to final share request, banning", user)
+                self.probed_users[user] = "pending_ban"
+                self.strike_leecher(user)
 
         elif self.probed_users[user].startswith("pending_ban"):
             self.strike_leecher(user)
