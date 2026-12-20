@@ -445,7 +445,7 @@ From `PLUGININFO`:
 
 - **Name:** `DELEECH`
 - **Description:** `Leech detector SQLite version`
-- **Version:** `2026-12-19r00`
+- **Version:** `2026-12-20r00`
 - **Author:** `Paradigm_city`
 
 ---
